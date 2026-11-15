@@ -130,6 +130,7 @@ Uso:
 
 Opções:
   -s, --syncdeps                   Instalar depends e makedepends
+      --checkdeps                  Conferir depends/makedepends nos repositórios e abortar se faltar algum
   -i, --install                    Instalar pacote após o build
   -f, --force                      Forçar reinstalação do pacote
   -q, --quiet                      Silenciar saída dos comandos
@@ -139,7 +140,7 @@ Opções:
       --sign                       Assinar o pacote recém-construído após o build
       --sign-only                  Assinar pacotes do repositório local (sem build)
       --reindex                    Atualizar o índice do repositório local após o build
-      --reindex-only               Recriar o índice do repositório local e sair
+      --reindex-only               Recriar o índice do repositório local (assina pacotes sem .sig2) e sair
       --reindex-all                Assinar todos os pacotes e recriar o índice do repositório local e sair
   -c|--clean                       Limpar diretórios de trabalho
   -p|--print-config                Imprimir configuracao do /etc/pkgmake.conf
@@ -149,6 +150,9 @@ Opções:
   new --from-voidlinuxbr <pacote>  Importar template de pacote da Comunidade VoidLinuxBR (requer revisão manual)
   new --from-void <pacote>         Importar template de pacote do Void Linux (requer revisão manual)
   new --from-venom <pacote>        Importar template de pacote do Venom Linux (requer revisão manual)
+  new --from-alpine <pacote>       Importar APKBUILD do Alpine Linux (requer revisão manual)
+  new --from-fedora <pacote>       Importar .spec do Fedora (requer revisão manual)
+  new --from-debian <pacote>       Importar pacote fonte do Debian (requer revisão manual)
   -h, --help                       Mostrar este ajuda
   -d, --debug                      Ativa modo debug
 
@@ -160,6 +164,32 @@ Exemplos:
   pkgmake -q
   pkgmake new nano
 ```
+
+ÍNDICE XLOCATE DO REPOSITÓRIO
+-----------------------------
+O pacote também instala o **voidbr-xlocate-index** em `/usr/local/bin/`.
+Ele gera o índice de arquivos (`xlocate`) de um repositório local de
+pacotes `.xbps`, no mesmo formato do índice oficial do Void, e grava
+**dentro do repositório**, em `<repo>/xlocate/xlocate.git` — assim o
+índice acompanha o repositório em qualquer mirror. É o índice usado pelo
+`vinstall -FR` do [`voidbr-vinstall`](https://github.com/voidlinuxbr/voidbr-vinstall).
+
+```
+voidbr-xlocate-index [-f|--force] [dir-do-repo] [destino-do-indice.git]
+```
+
+- `dir-do-repo`: padrão `/vg/void-mirror/extra`
+- `destino-do-indice.git`: padrão `<dir-do-repo>/xlocate/xlocate.git`
+- só regera quando o `x86_64-repodata` é mais novo que o índice; `-f` força
+
+Para regerar automaticamente no servidor (a cada hora, no minuto 5):
+
+```bash
+sudo install -Dm644 server/voidbr-xlocate-index.cron /etc/cron.d/voidbr-xlocate-index
+sudo voidbr-xlocate-index -f    # primeira geração
+```
+
+---
 
 ARQUIVO DE CONFIGURAÇÃO
 -----------------------

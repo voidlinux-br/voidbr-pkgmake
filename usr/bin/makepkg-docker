@@ -11,8 +11,13 @@
 set -euo pipefail
 
 red=$'\e[1;31m'
+green=$'\e[1;32m'
+yellow=$'\e[1;33m'
+blue=$'\e[1;34m'
 cyan=$'\e[1;36m'
+bold=$'\e[1m'
 rst=$'\e[0m'
+reset="$rst"
 
 msg() { echo -e "${cyan}==> $*${rst}"; }
 die() {
@@ -22,6 +27,51 @@ die() {
 
 IMAGE="${PKGMAKE_IMAGE:-voidbr/pkgmake-builder:latest}"
 CACHE_VOLUME="${PKGMAKE_CACHE_VOLUME:-pkgmake-xbps-cache}"
+
+usage() {
+	printf "%b\n" \
+		"${bold}${blue}pkgmake-docker${reset} — roda o pkgmake dentro de um container Void Linux limpo
+
+${bold}Uso:${reset}
+  pkgmake-docker [opções] [opções do pkgmake]
+  (rode na pasta do PKGFILE/PKGBUILD, igual ao pkgmake)
+
+${bold}Opções do pkgmake-docker:${reset}
+  ${green}-h${reset}, ${green}--help${reset}                       Mostrar esta ajuda
+      ${green}--build-image${reset}                (Re)construir a imagem docker e sair
+  ${green}-k${reset}, ${green}--pkgdest${reset} ${yellow}<path>${reset}             Diretório local onde os pacotes (.xbps) e o repodata serão gerados
+      ${green}--sign${reset}                       Assinar o pacote após o build
+      ${green}--privkey${reset} ${yellow}<path>${reset}             Caminho da chave privada PEM (se não existir, oferece criar)
+
+${bold}Opções do pkgmake:${reset}
+  Todas as outras opções são repassadas para o pkgmake dentro do container
+  (ex.: ${green}-s${reset}, ${green}-i${reset}, ${green}-f${reset}, ${green}-v${reset}, ${green}--reindex${reset}). Veja: ${green}pkgmake --help${reset}
+
+${bold}Configuração:${reset}
+  ${yellow}/etc/pkgmake.conf${reset} é obrigatório no host e é montado (somente leitura) no container.
+  PKGDEST, PACKAGER, SIGNPKG e PRIVKEY são lidos dele; ${green}-k${reset}, ${green}--sign${reset} e ${green}--privkey${reset} têm prioridade.
+
+${bold}Variáveis de ambiente:${reset}
+  ${yellow}PKGMAKE_IMAGE${reset}            Imagem a usar (padrão: ${cyan}voidbr/pkgmake-builder:latest${reset})
+  ${yellow}PKGMAKE_CACHE_VOLUME${reset}     Volume do cache do xbps (padrão: ${cyan}pkgmake-xbps-cache${reset})
+  ${yellow}GH_TOKEN${reset}                 Token do GitHub repassado ao container para clonar repositórios privados
+
+${bold}Exemplos:${reset}
+  ${cyan}pkgmake-docker -s${reset}                    Build instalando as dependências
+  ${cyan}pkgmake-docker -s --sign${reset}             Build e assinatura do pacote
+  ${cyan}pkgmake-docker -s -k ~/repodir${reset}       Build com destino diferente do /etc/pkgmake.conf
+  ${cyan}pkgmake-docker --build-image${reset}         Reconstruir a imagem"
+}
+
+# ajuda antes de qualquer verificação (docker, Dockerfile, /etc/pkgmake.conf)
+for a in "$@"; do
+	case "$a" in
+	-h | --help)
+		usage
+		exit 0
+		;;
+	esac
+done
 
 # pkgmake e arquivos de suporte do host (mesmo layout no repositório e instalado)
 bindir="$(dirname "$(readlink -f "$0")")"
@@ -56,7 +106,9 @@ PKGDEST=""
 PACKAGER=""
 SIGNPKG=0
 PRIVKEY=""
-[[ -f /etc/pkgmake.conf ]] && source /etc/pkgmake.conf
+# sem /etc/pkgmake.conf no host não há build: o container usa o mesmo arquivo
+[[ -f /etc/pkgmake.conf ]] || die "/etc/pkgmake.conf não encontrado no host"
+source /etc/pkgmake.conf
 
 args=()
 while (($#)); do
@@ -98,6 +150,7 @@ run_opts=(--rm -i)
 run_opts+=(
 	-e "PKGMAKE_UID=$(id -u)"
 	-e "PKGMAKE_GID=$(id -g)"
+	-e "PKGMAKE_HOST_PKGDEST=$(readlink -f "$PKGDEST")"
 	-v "$PWD:/build"
 	-w /build
 	-v "$(readlink -f "$PKGDEST"):/repo"
@@ -105,6 +158,11 @@ run_opts+=(
 	-v "$sharedir:/usr/share/pkgmake:ro"
 	-v "$CACHE_VOLUME:/var/cache/xbps"
 )
+
+# mesmo /etc/pkgmake.conf do host (somente leitura); PKGDEST, PACKAGER e a
+# chave continuam indo pela linha de comando (-k /repo, --packager, --privkey),
+# então os caminhos do host que estão no arquivo não atrapalham.
+run_opts+=(-v /etc/pkgmake.conf:/etc/pkgmake.conf:ro)
 
 # repassa o GH_TOKEN (só se existir no host) para clonar repositórios privados
 [[ -n "${GH_TOKEN:-}" ]] && run_opts+=(-e GH_TOKEN)
@@ -114,8 +172,26 @@ pm_args=(-k /repo)
 
 # assinatura: a chave entra só como leitura, nunca na imagem
 if [[ "$SIGNPKG" == 1 ]]; then
-	[[ -n "$PRIVKEY" && -f "$PRIVKEY" ]] ||
-		die "SIGNPKG=1, mas PRIVKEY não aponta para uma chave existente: ${PRIVKEY:-(vazio)}"
+	# sem PRIVKEY: procura nos mesmos lugares que o pkgmake
+	if [[ -z "$PRIVKEY" ]]; then
+		for k in "$HOME/.ssh/private.pem" "$HOME/.ssh/privkey.pem" \
+			"$HOME/.gnupg/private.pem" "$HOME/.gnupg/privkey.pem"; do
+			[[ -f "$k" ]] && PRIVKEY="$k" && break
+		done
+		: "${PRIVKEY:=$HOME/.ssh/privkey.pem}"
+	fi
+	# chave inexistente: cria aqui no host (dentro do container ela se perderia)
+	if [[ ! -f "$PRIVKEY" ]]; then
+		[[ -t 0 && -t 1 ]] ||
+			die "chave privada não encontrada: $PRIVKEY (crie com: pkgmake --gen-key)"
+		echo -e "${red}chave privada não encontrada: $PRIVKEY${rst}"
+		echo -e "${red}uma chave nova gera assinatura nova: as máquinas que já usam o seu repositório vão precisar aceitar a nova chave pública${rst}"
+		read -r -p "Criar a chave '$PRIVKEY' agora? [S/n]"
+		[[ -z "$REPLY" || "${REPLY^}" == [SY] ]] ||
+			die "assinatura cancelada: chave não encontrada: $PRIVKEY"
+		"$host_pkgmake" --gen-key --privkey "$PRIVKEY"
+		[[ -f "$PRIVKEY" ]] || die "não consegui criar a chave: $PRIVKEY"
+	fi
 	run_opts+=(-v "$(readlink -f "$PRIVKEY"):/keys/privkey.pem:ro")
 	pm_args+=(--sign --privkey /keys/privkey.pem)
 fi

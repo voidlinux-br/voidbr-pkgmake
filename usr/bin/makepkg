@@ -4,7 +4,7 @@
 #
 #  pkgmake — makepkg-like tool for Void XBPS
 #  Created: dom 21 dez 2025 11:47:51 -04
-#  Updated: dom 09 ago 2026 19:22:01 -04
+#  Updated: sáb 14 nov 2026 14:59:30 -04
 #
 #  Copyright (c) 2019-2026, Vilmar Catafesta <vcatafesta@gmail.com>
 #  Assembled By Vilmar Catafesta for the ChiliLinux project.
@@ -45,11 +45,13 @@ set -o pipefail
 
 #system
 declare APP="${0##*/}"
-declare _VERSION_="1.08.09-20260809"
+declare _VERSION_="1.11.14-20261114"
 declare APPDESC="$APP - Wraper for xbps-create"
 declare distro="$(uname -n)"
 declare DEPENDENCIES=(tput)
-declare FETCH_RE='-[^-]+[0-9]+[^.]*.xbps$'
+# separa o pkgname do resto (-<versão>_<revisão>.<arch>.xbps); funciona com
+# .x86_64.xbps e .noarch.xbps (o padrão antigo não pegava os noarch)
+declare FETCH_RE='-[0-9][^-]*_[0-9]+.*.xbps$'
 declare PKG_EXT='xbps'
 
 WORKDIR="$PWD"
@@ -60,13 +62,17 @@ PKGDIR="$WORKDIR/pkg"
 # e suja saídas capturadas (ex.: pkgver())
 unset CDPATH
 ARCH="$(uname -m)"
+# como no makepkg do Arch: PKGBUILDs usam $CARCH (ex.: case "$CARCH" in x86_64)...)
+export CARCH="${CARCH:-$ARCH}"
 
 SYNCDEPS=0
 CLI_SYNCDEPS=""
+CHECKDEPS=0
 
 INSTALLPKG=0
 FORCEPKG=0
 PRIVKEY=""
+CLI_PRIVKEY=""
 
 SIGNPKG=0
 CLI_SIGNPKG=""
@@ -162,6 +168,18 @@ pkgmake_new() {
 			MODE="venom"
 			shift
 			;;
+		--from-alpine)
+			MODE="alpine"
+			shift
+			;;
+		--from-fedora)
+			MODE="fedora"
+			shift
+			;;
+		--from-debian)
+			MODE="debian"
+			shift
+			;;
 		-*)
 			die "opção inválida: $1"
 			;;
@@ -175,11 +193,19 @@ pkgmake_new() {
 	[[ -z "$PKGNAME" ]] &&
 		die "nome do pacote não informado"
 
-	validate_pkgname "$PKGNAME" ||
-		die "nome de pacote inválido: '$PKGNAME' (use apenas letras, números, '.', '_' ou '-')"
+	# Venom e Alpine aceitam repositório/pacote (ex.: core/vim, community/figlet)
+	if [[ "$PKGNAME" == */* && ( "$MODE" == venom || "$MODE" == alpine ) ]]; then
+		[[ "$PKGNAME" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] ||
+			die "nome de pacote inválido: '$PKGNAME' (use repositório/pacote, ex.: core/vim)"
+		validate_pkgname "${PKGNAME##*/}" ||
+			die "nome de pacote inválido: '${PKGNAME##*/}'"
+	else
+		validate_pkgname "$PKGNAME" ||
+			die "nome de pacote inválido: '$PKGNAME' (use apenas letras, números, '.', '_' ou '-')"
+	fi
 
 	[[ "$MODE" != "skeleton" ]] && DIRPKGFILE="$MODE"
-	DIRPKGFILE+="-${PKGNAME}"
+	DIRPKGFILE+="-${PKGNAME##*/}"
 	[[ -e "${DIRPKGFILE}" ]] &&
 		die "diretório '$DIRPKGFILE' já existe"
 
@@ -198,6 +224,15 @@ pkgmake_new() {
 		;;
 	venom)
 		from_venom "$PKGNAME" "${DIRPKGFILE}"
+		;;
+	alpine)
+		from_alpine "$PKGNAME" "${DIRPKGFILE}"
+		;;
+	fedora)
+		from_fedora "$PKGNAME" "${DIRPKGFILE}"
+		;;
+	debian)
+		from_debian "$PKGNAME" "${DIRPKGFILE}"
 		;;
 	*)
 		die "modo interno inválido"
@@ -345,6 +380,7 @@ from_venom() {
 			esac
 		done
 
+		translate_pkgfile_deps venom PKGFILE
 		shfmt -w PKGFILE
 		msg "PKGFILE criado com sucesso."
 		msg "Entre no diretório com: cd ${DIRPKGFILE}"
@@ -516,6 +552,617 @@ sh_pre_post_install() {
 }
 
 # -------------------------------------------------------------------
+# helpers comuns dos importadores (Alpine/Fedora/Debian)
+# -------------------------------------------------------------------
+import_dl() {
+	curl -fsSL --retry 2 -- "$1"
+}
+
+# gera a lista bash 'a' 'b' (aspas simples) a partir dos argumentos
+bash_list() {
+	local i out=""
+	for i in "$@"; do
+		out+="'${i//\'/\'\\\'\'}' "
+	done
+	echo "${out% }"
+}
+
+import_gitignore() {
+	{
+		echo "pkg/"
+		echo "src/"
+	} >.gitignore
+}
+
+import_finish() {
+	local dir="$1"
+	shfmt -w PKGFILE 2>/dev/null || true
+	cd - >/dev/null || true
+	msg "${dir}/PKGFILE criado com sucesso."
+	msg "Entre no diretório: ${yellow}cd $dir${rst}"
+	msg "Revisão manual obrigatória."
+}
+
+# -------------------------------------------------------------------
+# new --from-alpine <pkgname>   (ou main/pkg, community/pkg, testing/pkg)
+# Importa APKBUILD do Alpine Linux (aports, espelho do GitHub)
+# -------------------------------------------------------------------
+from_alpine() {
+	local PKGNAME="$1" DIRPKGFILE="$2"
+	local ALPINE_RAW="https://raw.githubusercontent.com/alpinelinux/aports/master"
+	local repos=(main community testing) repo pkg found="" s f
+	local TMP
+
+	if [[ "$PKGNAME" == */* ]]; then
+		repos=("${PKGNAME%%/*}")
+		pkg="${PKGNAME##*/}"
+	else
+		pkg="$PKGNAME"
+	fi
+
+	TMP="$(mktemp -d)"
+	trap 'rm -rf -- "$TMP"' EXIT
+
+	msg "Procurando APKBUILD no Alpine: $pkg"
+	for repo in "${repos[@]}"; do
+		if import_dl "$ALPINE_RAW/$repo/$pkg/APKBUILD" >"$TMP/APKBUILD" 2>/dev/null; then
+			found="$repo"
+			break
+		fi
+	done
+	[[ -n "$found" ]] || die "APKBUILD não encontrado no Alpine para '$pkg' (repos: ${repos[*]})"
+	msg "Pacote encontrado: $found/$pkg"
+
+	mkdir -p "$DIRPKGFILE"
+	cd "$DIRPKGFILE" || die "não foi possível entrar no diretório '$DIRPKGFILE'"
+
+	# lê as variáveis do APKBUILD num subshell sem rede/efeitos (só atribuições)
+	local meta
+	meta="$(
+		cd "$TMP" &&
+			env -i PATH=/usr/bin:/bin bash -c '
+				CBUILD=x CHOST=x CARCH=x CTARGET=x srcdir=/src pkgdir=/pkg startdir=/start
+				source ./APKBUILD >/dev/null 2>&1 || true
+				for v in pkgname pkgver pkgrel pkgdesc url license builddir; do
+					printf "%s=%q\n" "$v" "${!v}"
+				done
+				printf "a_depends=%q\n" "$depends"
+				printf "a_makedepends=%q\n" "$makedepends $makedepends_build $makedepends_host"
+				printf "a_source=%q\n" "$source"
+				printf "a_install=%q\n" "$install"
+			'
+	)" || die "falha ao ler o APKBUILD"
+
+	local pkgname pkgver pkgrel pkgdesc url license builddir a_depends a_makedepends a_source a_install
+	eval "$meta"
+
+	# fontes: URLs ficam no source; arquivos locais (patches etc.) são baixados
+	local srcs=() locals=() patches=()
+	for s in $a_source; do
+		if [[ "$s" == *://* ]]; then
+			srcs+=("$s")
+		else
+			f="${s##*::}"
+			if import_dl "$ALPINE_RAW/$found/$pkg/$f" >"$f" 2>/dev/null; then
+				locals+=("$f")
+				[[ "$f" == *.patch ]] && patches+=("$f")
+			else
+				rm -f "$f"
+				warn "arquivo local do APKBUILD não encontrado: $f"
+			fi
+		fi
+	done
+	# scripts de instalação do Alpine (.pre-install, .post-install...) ficam só para referência
+	for s in $a_install; do
+		import_dl "$ALPINE_RAW/$found/$pkg/$s" >"$s" 2>/dev/null || rm -f "$s"
+	done
+
+	# funções do APKBUILD (renomeadas para _alpine_*), sem as dos subpacotes
+	local fns
+	fns="$(
+		cd "$TMP" &&
+			env -i PATH=/usr/bin:/bin bash -c '
+				source ./APKBUILD >/dev/null 2>&1 || true
+				# variáveis auxiliares do APKBUILD (_commit, _pkgver...)
+				for v in $(compgen -v | grep -E "^_[A-Za-z0-9]"); do
+					printf "%s=%q\n" "$v" "${!v}"
+				done
+				echo
+				for fn in prepare build check package; do
+					declare -F "$fn" >/dev/null && declare -f "$fn" | sed "1s/^$fn /_alpine_$fn /"
+				done
+			'
+	)"
+
+	[[ -n "$builddir" && "$builddir" != "/src/" ]] || builddir="/src/$pkgname-$pkgver"
+	builddir="${builddir/#\/src/\$srcdir}"
+
+	{
+		echo "#!/usr/bin/env bash"
+		echo "# NOTE: Imported from Alpine Linux ($found/$pkg)"
+		echo "# NOTE: Source: https://gitlab.alpinelinux.org/alpine/aports/-/tree/master/$found/$pkg"
+		echo "# NOTE: This PKGFILE is PARTIAL and MUST be reviewed"
+		echo "# Maintainer: $PACKAGER"
+		echo
+		echo "pkgname=$pkgname"
+		echo "pkgver=$pkgver"
+		echo "pkgrel=$((pkgrel + 1))"
+		echo "pkgdesc=$(bash_list "$pkgdesc")"
+		echo "url=$(bash_list "$url")"
+		echo "arch=('x86_64')"
+		printf 'license=(%s)\n' "$(bash_list "$license")"
+		echo "source=($(bash_list "${srcs[@]}" "${locals[@]}"))"
+		echo "md5sums=('SKIP')"
+		[[ -n "$a_install" ]] && echo "# NOTE: Alpine install scripts (revisar e passar para pre/post_install): $a_install"
+		echo
+		echo "# ambiente esperado pelas funções do Alpine"
+		echo "CBUILD=\"\$(gcc -dumpmachine)\""
+		echo "CHOST=\"\$CBUILD\""
+		echo "CARCH=\"\$(uname -m)\""
+		# o srcdir só existe na hora do build: o builddir é montado dentro de cada etapa
+		echo "_alpine_builddir=\"${builddir#\$srcdir/}\""
+		echo '_alpine_cd() { builddir="$srcdir/$_alpine_builddir"; cd "$builddir"; }'
+		echo
+		echo "default_prepare() {"
+		echo "	local p"
+		echo "	for p in $(bash_list "${patches[@]}"); do"
+		echo "		msg \"Aplicando patch: \$p\""
+		echo "		patch -p1 -i \"\$srcdir/\$p\""
+		echo "	done"
+		echo "}"
+		echo
+		echo "$fns"
+		echo
+		if grep -q '^_alpine_prepare ' <<<"$fns"; then
+			echo 'prepare() { _alpine_cd && _alpine_prepare; }'
+		else
+			echo 'prepare() { _alpine_cd && default_prepare; }'
+		fi
+		grep -q '^_alpine_build ' <<<"$fns" && echo 'build() { _alpine_cd && _alpine_build; }'
+		grep -q '^_alpine_package ' <<<"$fns" && echo 'package() { _alpine_cd && _alpine_package; }'
+		echo
+		sh_pre_post_install
+	} >PKGFILE
+
+	mapfile -t IN_DEPS < <(tr -s ' \t' '\n\n' <<<"$a_depends" | sed '/^$/d')
+	mapfile -t IN_MDEPS < <(tr -s ' \t' '\n\n' <<<"$a_makedepends" | sed '/^$/d')
+	write_translated_deps alpine PKGFILE
+	import_gitignore
+	import_finish "$DIRPKGFILE"
+}
+
+# -------------------------------------------------------------------
+# new --from-fedora <pkgname>
+# Importa o .spec do Fedora (src.fedoraproject.org, rawhide)
+# -------------------------------------------------------------------
+
+# expande macros %{...} conhecidas de uma linha do .spec
+fedora_expand() {
+	local l="$1" k
+	for k in "${!FEDORA_MACROS[@]}"; do
+		l="${l//"%{$k}"/"${FEDORA_MACROS[$k]}"}"
+		l="${l//"%{?$k}"/"${FEDORA_MACROS[$k]}"}"
+		l="${l//"%$k"/"${FEDORA_MACROS[$k]}"}"
+	done
+	l="${l//"%{?dist}"/}"
+	echo "$l"
+}
+
+# converte uma linha de %build/%install para shell
+FEDORA_SUBST=(
+	'%{buildroot}' '$pkgdir'
+	'$RPM_BUILD_ROOT' '$pkgdir'
+	'%{_prefix}' '/usr'
+	'%{_bindir}' '/usr/bin'
+	'%{_sbindir}' '/usr/bin'
+	'%{_libdir}' '/usr/lib'
+	'%{_libexecdir}' '/usr/libexec'
+	'%{_includedir}' '/usr/include'
+	'%{_datadir}' '/usr/share'
+	'%{_mandir}' '/usr/share/man'
+	'%{_infodir}' '/usr/share/info'
+	'%{_docdir}' '/usr/share/doc'
+	'%{_sysconfdir}' '/etc'
+	'%{_localstatedir}' '/var'
+	'%{_unitdir}' '/usr/lib/systemd/system'
+	'%{?_smp_mflags}' '-j$(nproc)'
+	'%{_smp_mflags}' '-j$(nproc)'
+	'%{optflags}' '$CFLAGS'
+	'%{build_ldflags}' '$LDFLAGS'
+	'%{__python3}' 'python3'
+	'%{python3}' 'python3'
+	'%{__make}' 'make'
+	'%{__cmake}' 'cmake'
+	'%configure' './configure --prefix=/usr --sysconfdir=/etc --localstatedir=/var --mandir=/usr/share/man --infodir=/usr/share/info'
+	'%make_build' 'make -j$(nproc)'
+	'%make_install' 'make install DESTDIR="$pkgdir"'
+	'%cmake_build' 'cmake --build build'
+	'%cmake_install' 'DESTDIR="$pkgdir" cmake --install build'
+	'%cmake' 'cmake -B build -DCMAKE_INSTALL_PREFIX=/usr -DCMAKE_BUILD_TYPE=Release'
+	'%meson_build' 'meson compile -C build'
+	'%meson_install' 'DESTDIR="$pkgdir" meson install -C build'
+	'%meson' 'meson setup build --prefix=/usr --buildtype=release'
+	'%pyproject_wheel' 'python3 -m build --wheel --no-isolation'
+	'%pyproject_install' 'python3 -m installer --destdir="$pkgdir" dist/*.whl'
+	'%py3_build' 'python3 setup.py build'
+	'%py3_install' 'python3 setup.py install --root="$pkgdir" --optimize=1'
+)
+
+fedora_shell_line() {
+	local l a b i pat
+	l="$(fedora_expand "$1")"
+	for ((i = 0; i < ${#FEDORA_SUBST[@]}; i += 2)); do
+		a="${FEDORA_SUBST[i]}"
+		b="${FEDORA_SUBST[i + 1]}"
+		l="${l//"$a"/"$b"}"
+	done
+	# %global _configure ../configure (build fora da árvore)
+	[[ -n "${FEDORA_MACROS[_configure]:-}" ]] && l="${l//"./configure --prefix"/"${FEDORA_MACROS[_configure]} --prefix"}"
+	# %{SOURCEn} -> arquivo copiado para o srcdir
+	while [[ "$l" =~ %\{?SOURCE([0-9]+)\}? ]]; do
+		pat="${BASH_REMATCH[0]}"
+		b="\$srcdir/${FEDORA_SRC[${BASH_REMATCH[1]}]##*/}"
+		l="${l//"$pat"/"$b"}"
+	done
+
+	case "$l" in
+	%find_lang* | %pyproject_save_files* | %ldconfig* | %set_build_flags* | %py3_shebang_fix* | %\{?ldconfig*)
+		echo "	# $l"
+		return 0
+		;;
+	%if* | %else* | %endif* | %global* | %define* | %bcond*)
+		echo "	# NOTE(revisar): $l"
+		return 0
+		;;
+	esac
+	if [[ "$l" =~ %[a-zA-Z_{] ]]; then
+		echo "	# NOTE(revisar macro): $l"
+		return 0
+	fi
+	echo "	$l"
+}
+
+from_fedora() {
+	local PKGNAME="$1" DIRPKGFILE="$2"
+	local REPO_URL="https://src.fedoraproject.org/rpms/${PKGNAME}.git"
+	local spec line tag val section="" k n sub
+	local name="" version="" release="" summary="" license="" url="" setupdir=""
+	local deps=() mdeps=() patches=() srcs=() locals=() buildl=() installl=() prepl=() toks=()
+	declare -gA FEDORA_MACROS=() FEDORA_SRC=()
+
+	git ls-remote --exit-code "$REPO_URL" &>/dev/null ||
+		die "pacote '$PKGNAME' não encontrado no Fedora ($REPO_URL)"
+
+	cmd_run git clone --depth=1 "$REPO_URL" "$DIRPKGFILE" ||
+		die "erro ao clonar '$PKGNAME' do Fedora"
+	cd "$DIRPKGFILE" || die "não foi possível entrar no diretório '$DIRPKGFILE'"
+	rm -rf .git
+	spec="${PKGNAME}.spec"
+	[[ -f "$spec" ]] || spec="$(ls ./*.spec 2>/dev/null | head -n1)"
+	[[ -f "$spec" ]] || die ".spec não encontrado"
+
+	# %global/%define simples (nome valor)
+	while read -r tag k val; do
+		[[ -n "$k" && -n "$val" && "$val" != *%\(* ]] || continue
+		FEDORA_MACROS["$k"]="$val"
+	done < <(grep -E '^%(global|define)[[:space:]]' "$spec")
+
+	sub=0 # dentro de %package de subpacote
+	while IFS= read -r line || [[ -n "$line" ]]; do
+		case "$line" in
+		# %prep antes de %pre*: senão "%prep" casaria com "%pre*"
+		%prep*) section="prep" ; continue ;;
+		%build*) section="build" ; continue ;;
+		%install*) section="install" ; continue ;;
+		%package*) sub=1 section="" ; continue ;;
+		%description* | %files* | %changelog* | %pre* | %post* | %check* | %preun* | %postun* | %posttrans*)
+			section="skip"
+			continue
+			;;
+		esac
+
+		case "$section" in
+		build) buildl+=("$line"); continue ;;
+		install) installl+=("$line"); continue ;;
+		prep)
+			if [[ "$line" =~ ^%(autosetup|setup).*-n[[:space:]]+([^[:space:]]+) ]]; then
+				setupdir="${BASH_REMATCH[2]}"
+			elif [[ "$line" != %autosetup* && "$line" != %setup* && "$line" != %autopatch* && "$line" != %patch* ]]; then
+				prepl+=("$line")
+			fi
+			continue
+			;;
+		skip) continue ;;
+		esac
+
+		# Requires(post) etc. são dos scriptlets do rpm
+		[[ "$line" =~ ^Requires\( ]] && continue
+		[[ "$line" =~ ^([A-Za-z]+[0-9]*):[[:space:]]*(.*)$ ]] || continue
+		tag="${BASH_REMATCH[1]}"
+		val="$(fedora_expand "${BASH_REMATCH[2]}")"
+		case "$tag" in
+		Name) name="$val"; FEDORA_MACROS[name]="$val"; FEDORA_MACROS[NAME]="$val" ;;
+		Version) version="$val"; FEDORA_MACROS[version]="$val"; FEDORA_MACROS[VERSION]="$val" ;;
+		Release) release="${val%%%*}"; release="${release%%.*}" ;;
+		Summary) ((sub)) || summary="$val" ;;
+		License) ((sub)) || license="$val" ;;
+		URL) url="$val"; FEDORA_MACROS[url]="$val"; FEDORA_MACROS[URL]="$val" ;;
+		Source*)
+			n="${tag#Source}"
+			n="${n:-0}"
+			FEDORA_SRC["$n"]="$val"
+			if [[ "$val" == *://* ]]; then
+				srcs+=("$val")
+			elif [[ -f "${val##*/}" ]]; then
+				locals+=("${val##*/}")
+			else
+				warn "Source do .spec não resolvido: $val"
+			fi
+			;;
+		Patch*)
+			if [[ "$val" == *://* ]]; then
+				srcs+=("$val")
+				patches+=("${val##*/}")
+			elif [[ -f "${val##*/}" ]]; then
+				locals+=("${val##*/}")
+				patches+=("${val##*/}")
+			fi
+			;;
+		BuildRequires)
+			read -r -a toks <<<"$(echo "$val" | sed -E 's/[[:space:]]*(>=|<=|=|>|<)[[:space:]]*/\1/g; s/,/ /g')"
+			mdeps+=("${toks[@]}")
+			;;
+		Requires)
+			((sub)) && continue
+			read -r -a toks <<<"$(echo "$val" | sed -E 's/[[:space:]]*(>=|<=|=|>|<)[[:space:]]*/\1/g; s/,/ /g')"
+			deps+=("${toks[@]}")
+			;;
+		esac
+	done <"$spec"
+
+	[[ -n "$name" && -n "$version" ]] || die "não consegui ler Name/Version do .spec"
+	# Requires do próprio pacote (ex.: nano = %{version}) não fazem sentido aqui
+	local d clean=()
+	for d in "${deps[@]}"; do
+		[[ "$d" == "$name"* || "$d" == *%* ]] && continue
+		clean+=("$d")
+	done
+	deps=("${clean[@]}")
+	clean=()
+	for d in "${mdeps[@]}"; do
+		[[ "$d" == *%* ]] && continue
+		clean+=("$d")
+	done
+	mdeps=("${clean[@]}")
+
+	[[ -n "$setupdir" ]] || setupdir="$name-$version"
+	setupdir="$(fedora_expand "$setupdir")"
+
+	{
+		echo "#!/usr/bin/env bash"
+		echo "# NOTE: Imported from Fedora ($PKGNAME.spec, rawhide)"
+		echo "# NOTE: Source: https://src.fedoraproject.org/rpms/$PKGNAME"
+		echo "# NOTE: This PKGFILE is PARTIAL and MUST be reviewed (o .spec original fica ao lado)"
+		echo "# Maintainer: $PACKAGER"
+		echo
+		echo "pkgname=$name"
+		echo "pkgver=$version"
+		echo "pkgrel=${release:-1}"
+		echo "pkgdesc=$(bash_list "$summary")"
+		echo "url=$(bash_list "$url")"
+		echo "arch=('x86_64')"
+		echo "license=($(bash_list "$license"))"
+		echo "source=($(bash_list "${srcs[@]}" "${locals[@]}"))"
+		echo "md5sums=('SKIP')"
+		echo
+		echo "prepare() {"
+		echo "	cd \"\$srcdir/$setupdir\""
+		echo "	local p"
+		echo "	for p in $(bash_list "${patches[@]}"); do"
+		echo "		msg \"Aplicando patch: \$p\""
+		echo "		patch -p1 -i \"\$srcdir/\$p\""
+		echo "	done"
+		for line in "${prepl[@]}"; do
+			[[ -n "$line" && "$line" != \#* ]] && fedora_shell_line "$line"
+		done
+		echo "}"
+		echo
+		echo "build() {"
+		echo "	cd \"\$srcdir/$setupdir\""
+		for line in "${buildl[@]}"; do
+			[[ -n "$line" ]] && fedora_shell_line "$line"
+		done
+		echo "}"
+		echo
+		echo "package() {"
+		echo "	cd \"\$srcdir/$setupdir\""
+		for line in "${installl[@]}"; do
+			[[ -n "$line" ]] && fedora_shell_line "$line"
+		done
+		echo "}"
+		echo
+		sh_pre_post_install
+	} >PKGFILE
+
+	IN_DEPS=("${deps[@]}")
+	IN_MDEPS=("${mdeps[@]}")
+	write_translated_deps fedora PKGFILE
+	import_gitignore
+	import_finish "$DIRPKGFILE"
+}
+
+# -------------------------------------------------------------------
+# new --from-debian <pkgname>
+# Importa o pacote fonte do Debian (sid) via sources.debian.org
+# -------------------------------------------------------------------
+
+# Build-Depends/Depends do debian/control -> tokens "nome>=versão"
+debian_dep_tokens() {
+	# junta continuações, tira alternativas (fica a 1ª), arch/profile e substvars
+	tr '\n' ' ' |
+		tr ',' '\n' |
+		sed -E 's/\|.*$//; s/\[[^]]*\]//g; s/<[^>]*>//g; s/\$\{[^}]*\}//g; s/:any|:native//g' |
+		sed -E 's/\(([<>=]+)[[:space:]]*([^)]*)\)/\1\2/; s/<</</; s/>>/>/' |
+		tr -d ' \t' |
+		sed '/^$/d'
+}
+
+from_debian() {
+	local PKGNAME="$1" DIRPKGFILE="$2"
+	local API="https://sources.debian.org" POOL="https://deb.debian.org/debian/pool/main"
+	local json ver upver prefix data dsc f p style="autotools"
+	local srcs=() patches=() bdeps=() rdeps=()
+
+	command -v jq >/dev/null 2>&1 || die "jq necessário para importar do Debian"
+
+	msg "Procurando pacote fonte no Debian: $PKGNAME"
+	json="$(import_dl "$API/api/src/$PKGNAME/")" || die "falha ao consultar sources.debian.org"
+	ver="$(jq -r '.versions[0].version // empty' <<<"$json")"
+	[[ -n "$ver" ]] || die "pacote fonte '$PKGNAME' não encontrado no Debian"
+	msg "Versão: $ver"
+
+	data="$API/data/main/${PKGNAME:0:1}/$PKGNAME/$ver"
+	prefix="${PKGNAME:0:1}"
+	[[ "$PKGNAME" == lib* ]] && {
+		prefix="${PKGNAME:0:4}"
+		data="$API/data/main/$prefix/$PKGNAME/$ver"
+	}
+
+	mkdir -p "$DIRPKGFILE/debian"
+	cd "$DIRPKGFILE" || die "não foi possível entrar no diretório '$DIRPKGFILE'"
+
+	import_dl "$data/debian/control" >debian/control || die "debian/control não encontrado"
+	import_dl "$data/debian/rules" >debian/rules 2>/dev/null || rm -f debian/rules
+
+	# patches (quilt): debian/patches/series
+	if import_dl "$data/debian/patches/series" >debian/series 2>/dev/null; then
+		while read -r p _; do
+			[[ -z "$p" || "$p" == \#* ]] && continue
+			f="${p##*/}"
+			if import_dl "$data/debian/patches/$p" >"$f" 2>/dev/null; then
+				patches+=("$f")
+			else
+				rm -f "$f"
+				warn "patch do Debian não encontrado: $p"
+			fi
+		done <debian/series
+	else
+		rm -f debian/series
+	fi
+
+	# tarball original: lido do .dsc
+	upver="${ver#*:}"
+	dsc="$(import_dl "$POOL/$prefix/$PKGNAME/${PKGNAME}_${upver}.dsc" 2>/dev/null || true)"
+	f="$(sed -n '/^Files:/,/^[^ ]/p' <<<"$dsc" | awk '{print $3}' | grep -E '\.orig\.tar\.[a-z0-9]+$|^[^_]+_[^-]+\.tar\.[a-z0-9]+$' | head -n1)"
+	if [[ -n "$f" ]]; then
+		srcs+=("$POOL/$prefix/$PKGNAME/$f")
+	else
+		warn "tarball original não encontrado no .dsc; ajuste o source manualmente"
+	fi
+	upver="${upver%-*}"
+	upver="${upver%%+dfsg*}"
+	upver="${upver%%+ds*}"
+
+	# dependências: Build-Depends do fonte e Depends do 1º pacote binário
+	mapfile -t bdeps < <(
+		awk '/^Build-Depends(-Arch|-Indep)?:/ {p=1; sub(/^[^:]*:/, ""); print; next}
+		     p && /^[ \t]/ {print; next} {p=0}' debian/control | debian_dep_tokens
+	)
+	mapfile -t rdeps < <(
+		awk '/^Package:/ {n++} n==1 && /^Depends:/ {p=1; sub(/^[^:]*:/, ""); print; next}
+		     p && /^[ \t]/ {print; next} {p=0}' debian/control | debian_dep_tokens
+	)
+
+	# estilo de build pelo Build-Depends
+	if printf '%s\n' "${bdeps[@]}" | grep -qE '^(meson|dh-sequence-meson)'; then
+		style="meson"
+	elif printf '%s\n' "${bdeps[@]}" | grep -qE '^cmake'; then
+		style="cmake"
+	elif printf '%s\n' "${bdeps[@]}" | grep -qE '^(dh-python|dh-sequence-python3|python3-setuptools|pybuild-plugin-pyproject)'; then
+		style="python"
+	fi
+
+	local desc homepage
+	desc="$(awk '/^Package:/ {n++} n==1 && /^Description:/ {sub(/^Description:[ \t]*/, ""); print; exit}' debian/control)"
+	homepage="$(awk '/^Homepage:/ {sub(/^Homepage:[ \t]*/, ""); print; exit}' debian/control)"
+
+	{
+		echo "#!/usr/bin/env bash"
+		echo "# NOTE: Imported from Debian ($PKGNAME $ver, sid)"
+		echo "# NOTE: Source: https://sources.debian.org/src/$PKGNAME/$ver/"
+		echo "# NOTE: This PKGFILE is PARTIAL and MUST be reviewed"
+		echo "# NOTE: o Debian calcula boa parte do depends no build (\${shlibs:Depends}); confira o depends"
+		echo "# NOTE: debian/rules e debian/control ficam em ./debian para referência (build_style detectado: $style)"
+		echo "# Maintainer: $PACKAGER"
+		echo
+		echo "pkgname=$PKGNAME"
+		echo "pkgver=$upver"
+		echo "pkgrel=1"
+		echo "pkgdesc=$(bash_list "$desc")"
+		echo "url=$(bash_list "$homepage")"
+		echo "arch=('x86_64')"
+		echo "license=('custom')"
+		echo "source=($(bash_list "${srcs[@]}" "${patches[@]}"))"
+		echo "md5sums=('SKIP')"
+		echo
+		echo "_builddir() { cd \"\$srcdir/$PKGNAME-$upver\" 2>/dev/null || cd \"\$srcdir\"/*/; }"
+		echo
+		echo "prepare() {"
+		echo "	_builddir"
+		echo "	local p"
+		echo "	for p in $(bash_list "${patches[@]}"); do"
+		echo "		msg \"Aplicando patch: \$p\""
+		echo "		patch -p1 -i \"\$srcdir/\$p\""
+		echo "	done"
+		echo "}"
+		echo
+		case "$style" in
+		meson)
+			echo 'build() { _builddir; meson setup build --prefix=/usr --buildtype=release; meson compile -C build; }'
+			echo 'package() { _builddir; DESTDIR="$pkgdir" meson install -C build; }'
+			;;
+		cmake)
+			echo 'build() { _builddir; cmake -B build -DCMAKE_INSTALL_PREFIX=/usr -DCMAKE_BUILD_TYPE=Release; cmake --build build; }'
+			echo 'package() { _builddir; DESTDIR="$pkgdir" cmake --install build; }'
+			;;
+		python)
+			echo 'build() { _builddir; python3 -m build --wheel --no-isolation; }'
+			echo 'package() { _builddir; python3 -m installer --destdir="$pkgdir" dist/*.whl; }'
+			;;
+		*)
+			# autotools (configure/configure.ac) ou só Makefile
+			echo 'build() {'
+			echo '	_builddir'
+			echo '	if [ -x configure ] || [ -f configure.ac ] || [ -f configure.in ]; then'
+			echo '		[ -x configure ] || autoreconf -fi'
+			echo '		./configure --prefix=/usr --sysconfdir=/etc --localstatedir=/var --mandir=/usr/share/man --infodir=/usr/share/info'
+			echo '		make'
+			echo '	else'
+			echo '		make PREFIX=/usr prefix=/usr'
+			echo '	fi'
+			echo '}'
+			echo 'package() {'
+			echo '	_builddir'
+			echo '	if [ -f config.status ]; then'
+			echo '		make DESTDIR="$pkgdir" install'
+			echo '	else'
+			echo '		make DESTDIR="$pkgdir" PREFIX=/usr prefix=/usr install'
+			echo '	fi'
+			echo '}'
+			;;
+		esac
+		echo
+		sh_pre_post_install
+	} >PKGFILE
+
+	IN_DEPS=("${rdeps[@]}")
+	IN_MDEPS=("${bdeps[@]}")
+	write_translated_deps debian PKGFILE
+	import_gitignore
+	import_finish "$DIRPKGFILE"
+}
+
+# -------------------------------------------------------------------
 # new --from-arch <pkgname>
 # Importa template oficial do Arch Linux
 # -------------------------------------------------------------------
@@ -572,6 +1219,8 @@ from_arch() {
 		echo
 		sh_pre_post_install
 	} >PKGFILE
+
+	translate_pkgfile_deps arch PKGFILE
 
 	{
 		echo "pkg/"
@@ -638,7 +1287,9 @@ from_void() {
 		echo "# NOTE: Source: https://github.com/void-linux/void-packages"
 		echo "# NOTE: This PKGFILE MUST be reviewed and adjusted before use"
 		echo
-		cat "$TMP/template"
+		# pre_install/post_install do xbps-src rodam no build (antes/depois do do_install);
+		# no pkgmake esses nomes são os scripts de instalação do pacote: renomeia
+		sed -E 's/^(pre|post)_install\(\)/void_\1_install()/' "$TMP/template"
 	} >PKGFILE
 
 	chmod +x PKGFILE
@@ -684,11 +1335,7 @@ validate_config() {
 
 	# Assinatura
 	if [[ "$SIGNPKG" -eq 1 ]]; then
-		if [[ -n "$PRIVKEY" ]]; then
-			[[ -f "$PRIVKEY" ]] || die "PRIVKEY definido, mas chave não encontrada: $PRIVKEY"
-		else
-			find_privkey || die "SIGNPKG=1, mas nenhuma chave privada encontrada"
-		fi
+		ensure_privkey
 	fi
 
 	# ---------------------------------------------
@@ -731,6 +1378,23 @@ validate_packager_sanity() {
 	fi
 }
 
+# arch-meson: wrapper do Arch usado em PKGBUILDs importados (--from-arch)
+# equivalente com os caminhos do Void (build-style meson do xbps-src)
+if ! command -v arch-meson >/dev/null 2>&1; then
+	arch-meson() {
+		meson setup \
+			--prefix=/usr \
+			--libexecdir=/usr/libexec \
+			--sbindir=/usr/bin \
+			--buildtype=plain \
+			--auto-features=auto \
+			--wrap-mode=nodownload \
+			-D b_pie=true \
+			-D python.bytecompile=1 \
+			"$@"
+	}
+fi
+
 cmd_run() {
 	if [[ "$VERBOSE" -eq 0 ]]; then
 		"$@" >/dev/null
@@ -761,7 +1425,7 @@ die() {
 }
 
 msg() { echo -e "${cyan}==> $*${reset}"; }
-warn() { echo -e "${yellow}==> aviso: $*${reset}" >&2; }
+warn() { echo -e "${yellow}==> AVISO: $*${reset}" >&2; }
 msg_error() {
 	printf "${red}ERROR: %s${reset}\n" "$*" >&2
 	exit 1
@@ -787,16 +1451,39 @@ VERBOSE=${red}${VERBOSE:-0}${rst}
 EOF
 }
 
+# gera a chave no caminho do PRIVKEY (--privkey ou /etc/pkgmake.conf);
+# sem PRIVKEY definido, usa ~/.ssh/privkey.pem
 gen_key() {
-	if [[ -f "$HOME/.ssh/$KEY_FILE" ]]; then
-		if ! readconf "Chave '$HOME/.ssh/${KEY_FILE}' já existe! Sobrescrever?"; then
-			die "chave já existe: $KEY_FILE"
+	local key="${PRIVKEY:-$HOME/.ssh/$KEY_FILE}"
+
+	if [[ -f "$key" ]]; then
+		if ! readconf "Chave '$key' já existe! Sobrescrever?"; then
+			die "chave já existe: $key"
 		fi
-		rm -f "$HOME/.ssh/$KEY_FILE"
+		rm -f "$key" "$key.pub"
 	fi
-	msg "Gerando chave RSA 4096 bits (PEM): $KEY_FILE"
-	cmd_run ssh-keygen -t rsa -b 4096 -m PEM -f "$HOME/.ssh/$KEY_FILE"
-	msg "Chave gerada com sucesso: $HOME/.ssh/$KEY_FILE"
+	mkdir -p "$(dirname "$key")" || die "não consegui criar o diretório da chave: $(dirname "$key")"
+	msg "Gerando chave RSA 4096 bits (PEM): $key"
+	cmd_run ssh-keygen -t rsa -b 4096 -m PEM -f "$key"
+	chmod 600 "$key"
+	PRIVKEY="$key"
+	msg "Chave gerada com sucesso: $key"
+	warn "chave nova = assinatura nova: as máquinas que já usam o seu repositório precisam aceitar a nova chave pública"
+}
+
+# garante que a chave de assinatura existe; se não existir, oferece criar
+# (só em terminal interativo; em CI/scripts para com erro)
+ensure_privkey() {
+	[[ -n "$PRIVKEY" ]] || find_privkey || PRIVKEY="$HOME/.ssh/$KEY_FILE"
+	[[ -f "$PRIVKEY" ]] && return 0
+
+	if [[ -t 0 && -t 1 ]]; then
+		warn "chave privada não encontrada: $PRIVKEY"
+		readconf "Criar a chave '$PRIVKEY' agora?" || die "assinatura cancelada: chave não encontrada: $PRIVKEY"
+		gen_key
+	else
+		die "chave privada não encontrada: $PRIVKEY (crie com: pkgmake --gen-key)"
+	fi
 }
 
 # get_repo_pkgver <nome-do-pacote> <repositorio-oficial>
@@ -958,6 +1645,481 @@ strip_dep_op() {
 	echo "$d"
 }
 
+# -------------------------------------------------------------------
+# Tradução de dependências (Arch/Venom -> Void)
+# tabela: usr/share/pkgmake/pkgnames.map
+# -------------------------------------------------------------------
+declare -gA PKGMAP=()       # nome-origem -> nome-void ("-" = remover)
+declare -gA PKGMAP_MAKE=()  # nome-void -> 1 (ferramenta só de build)
+declare -gA PKGMAP_DEVEL=() # nome-void -> pacote -devel fora do padrão
+declare -gA REPO_HAS_CACHE=()
+PKGMAP_LOADED=0
+
+pkgmap_file() {
+	local bindir d
+	bindir="$(dirname "$(readlink -f "$0")")"
+	for d in "$bindir/../share/pkgmake" /usr/local/share/pkgmake /usr/share/pkgmake; do
+		if [[ -f "$d/pkgnames.map" ]]; then
+			echo "$d/pkgnames.map"
+			return 0
+		fi
+	done
+	return 1
+}
+
+load_pkgmap() {
+	local file orig void rest t
+	((PKGMAP_LOADED)) && return 0
+	file="$(pkgmap_file)" || return 1
+	while read -r orig void rest; do
+		[[ -z "$orig" || "$orig" == \#* || -z "$void" ]] && continue
+		PKGMAP["$orig"]="$void"
+		for t in $rest; do
+			case "$t" in
+			make) PKGMAP_MAKE["$void"]=1 ;;
+			devel=*) PKGMAP_DEVEL["$void"]="${t#devel=}" ;;
+			esac
+		done
+	done <"$file"
+	PKGMAP_LOADED=1
+}
+
+declare -gA REPO_NAMES=()
+REPO_NAMES_LOADED=0
+
+# carrega de uma vez os nomes de todos os pacotes dos repositórios
+# (cada xbps-query -R relê o índice inteiro: ~0,3s por chamada)
+load_repo_names() {
+	((REPO_NAMES_LOADED)) && return 0
+	REPO_NAMES_LOADED=1
+	local opts=(-R) pv
+	[[ -n "${PKGDEST:-}" && -d "$PKGDEST" ]] && opts+=(--repository="$PKGDEST")
+	while read -r _ pv _; do
+		[[ -n "$pv" ]] && REPO_NAMES["${pv%-*}"]=1
+	done < <(xbps-query "${opts[@]}" -s '' 2>/dev/null)
+}
+
+# pacote existe nos repositórios do Void (configurados + PKGDEST local)?
+repo_has() {
+	local n="$1" r=1
+	local opts=(-R)
+	if [[ -n "${REPO_HAS_CACHE[$n]+x}" ]]; then
+		return "${REPO_HAS_CACHE[$n]}"
+	fi
+	load_repo_names
+	if [[ -n "${REPO_NAMES[$n]+x}" ]]; then
+		REPO_HAS_CACHE["$n"]=0
+		return 0
+	fi
+	# fora da lista (virtual/provides etc.): consulta individual
+	[[ -n "${PKGDEST:-}" && -d "$PKGDEST" ]] && opts+=(--repository="$PKGDEST")
+	xbps-query "${opts[@]}" "$n" >/dev/null 2>&1 && r=0
+	REPO_HAS_CACHE["$n"]=$r
+	return $r
+}
+
+# translate_name <origem> <nome>  -> nome no Void (vazio = remover)
+translate_name() {
+	local origin="$1" name="$2"
+	if [[ -n "${PKGMAP[$name]+x}" ]]; then
+		[[ "${PKGMAP[$name]}" == "-" ]] || echo "${PKGMAP[$name]}"
+		return 0
+	fi
+	case "$name" in
+	lib32-* | dh-* | debhelper*) return 0 ;;
+	python-*)
+		if [[ "$origin" == arch ]]; then
+			echo "python3-${name#python-}"
+			return 0
+		fi
+		;;
+	py3-*)
+		echo "python3-${name#py3-}"
+		return 0
+		;;
+	esac
+	echo "$name"
+}
+
+# pacote do Void que fornece um arquivo (usa o xlocate, se existir)
+# file_owner <padrão> -> nome do pacote (vazio se não achar)
+file_owner() {
+	local line pkgver
+	command -v xlocate >/dev/null 2>&1 || return 0
+	line="$(xlocate "$1" 2>/dev/null | head -n1)"
+	[[ -n "$line" ]] || return 0
+	pkgver="${line%%[[:space:]]*}"
+	echo "${pkgver%-*}"
+}
+
+# Debian: libfoo2-dev, libfoo-dev... tenta achar o nome do Void
+debian_guess() {
+	local n="$1" c
+	for c in "$n" "${n#lib}" "${n%%[0-9.]*}" "$(echo "${n#lib}" | sed -E 's/[0-9.]+$//')" "$(echo "$n" | sed -E 's/-?[0-9.]+$//')"; do
+		[[ -n "$c" ]] || continue
+		if repo_has "$c" || repo_has "$c-devel"; then
+			echo "$c"
+			return 0
+		fi
+	done
+	echo "$n"
+}
+
+# map_dep <origem> <token>
+# resultado em MAP_NAME (nome no Void, vazio = remover), MAP_OP (versão)
+# e MAP_ISDEV=1 quando a origem pede os headers (-dev/-devel/pkgconfig())
+map_dep() {
+	local origin="$1" tok="$2" name inner owner
+	MAP_NAME="" MAP_OP="" MAP_ISDEV=0
+	name="${tok%%[<>=]*}"
+	MAP_OP="${tok#"$name"}"
+
+	# dependências virtuais (Fedora/Alpine)
+	case "$name" in
+	pkgconfig\(*\) | pc:*)
+		inner="${name#pkgconfig(}"
+		inner="${inner%)}"
+		inner="${inner#pc:}"
+		owner="$(file_owner "/usr/*/pkgconfig/${inner}.pc")"
+		MAP_ISDEV=1
+		if [[ -n "$owner" ]]; then
+			MAP_NAME="$owner"
+		elif repo_has "${inner}-devel"; then
+			MAP_NAME="${inner}"
+		else
+			MAP_NAME="?pkgconfig:${inner}"
+		fi
+		return 0
+		;;
+	cmake\(*\))
+		inner="${name#cmake(}"
+		inner="${inner%)}"
+		owner="$(file_owner "/usr/*/cmake/*/${inner}Config.cmake")"
+		[[ -n "$owner" ]] || owner="$(file_owner "/usr/*/cmake/*/${inner,,}-config.cmake")"
+		MAP_ISDEV=1
+		MAP_NAME="${owner:-?cmake:${inner}}"
+		return 0
+		;;
+	perl\(*\))
+		inner="${name#perl(}"
+		inner="${inner%)}"
+		MAP_NAME="perl-${inner//::/-}"
+		return 0
+		;;
+	python3dist\(*\) | python3.*dist\(*\))
+		inner="${name#*dist(}"
+		inner="${inner%)}"
+		MAP_NAME="python3-${inner}"
+		return 0
+		;;
+	so:* | cmd:* | /*)
+		inner="${name#so:}"
+		inner="${inner#cmd:}"
+		[[ "$name" == cmd:* ]] && inner="/usr/bin/$inner"
+		[[ "$name" == so:* ]] && inner="/usr/lib/$inner"
+		owner="$(file_owner "$inner")"
+		MAP_NAME="${owner:-?file:${name}}"
+		return 0
+		;;
+	esac
+
+	case "$origin" in
+	alpine | debian)
+		if [[ "$name" == *-dev ]]; then
+			MAP_ISDEV=1
+			if [[ -n "${PKGMAP[$name]+x}" ]]; then
+				MAP_NAME="$(translate_name "$origin" "$name")"
+				return 0
+			fi
+			name="${name%-dev}"
+		fi
+		;;
+	fedora)
+		if [[ "$name" == *-devel ]]; then
+			MAP_ISDEV=1
+			if [[ -n "${PKGMAP[$name]+x}" ]]; then
+				MAP_NAME="$(translate_name "$origin" "$name")"
+				return 0
+			fi
+			name="${name%-devel}"
+		fi
+		;;
+	esac
+
+	MAP_NAME="$(translate_name "$origin" "$name")"
+	if [[ "$origin" == debian && -n "$MAP_NAME" && "$MAP_NAME" == "$name" ]] &&
+		command -v xbps-query >/dev/null 2>&1 && ! repo_has "$MAP_NAME"; then
+		MAP_NAME="$(debian_guess "$MAP_NAME")"
+	fi
+}
+
+# pacote -devel do Void para <nome> (vazio se não houver)
+devel_of() {
+	local n="$1"
+	if [[ -n "${PKGMAP_DEVEL[$n]+x}" ]]; then
+		# devel=- : pacote sem -devel útil para o build (toolchain/base)
+		[[ "${PKGMAP_DEVEL[$n]}" == "-" ]] || echo "${PKGMAP_DEVEL[$n]}"
+	elif [[ "$n" == *-devel ]]; then
+		echo "$n"
+	elif repo_has "$n-devel"; then
+		echo "$n-devel"
+	fi
+}
+
+# linhas inicial e final do array <var>=( ... ) no nível do arquivo
+dep_array_range() {
+	awk -v v="$2" '
+		!start && $0 ~ "^" v "=\\(" { start = NR }
+		start {
+			line = $0
+			sub(/#.*/, "", line)
+			if (index(line, ")")) { print start, NR; exit }
+		}
+	' "$1"
+}
+
+# itens do array <var> (um por linha, sem aspas e comentários)
+dep_array_items() {
+	local r s e
+	r="$(dep_array_range "$1" "$2")"
+	[[ -n "$r" ]] || return 0
+	read -r s e <<<"$r"
+	sed -n "${s},${e}p" "$1" |
+		sed -E 's/#.*$//' |
+		sed -E "1s/^$2=\\(//" |
+		sed -E '$s/\).*$//' |
+		tr -d "\"'" |
+		tr -s ' \t' '\n\n' |
+		sed '/^$/d'
+}
+
+# dep_array_write <arquivo> <var> <nota> <itens...>
+# substitui o array; se não existir, cria depois do depends (ou do pkgrel)
+dep_array_write() {
+	local f="$1" v="$2" note="$3"
+	shift 3
+	local r s e tmp after i
+	tmp="$(mktemp)"
+	{
+		[[ -n "$note" ]] && echo "$note"
+		if (($#)); then
+			echo "${v}=("
+			for i in "$@"; do
+				if [[ "$i" == *'$'* ]]; then
+					printf '\t"%s"\n' "$i"
+				else
+					printf "\t'%s'\n" "$i"
+				fi
+			done
+			echo ")"
+		else
+			echo "${v}=()"
+		fi
+	} >"$tmp.block"
+
+	r="$(dep_array_range "$f" "$v")"
+	if [[ -n "$r" ]]; then
+		read -r s e <<<"$r"
+		{
+			head -n $((s - 1)) "$f"
+			cat "$tmp.block"
+			tail -n +$((e + 1)) "$f"
+		} >"$tmp"
+	else
+		r="$(dep_array_range "$f" depends)"
+		if [[ -n "$r" ]]; then
+			read -r s after <<<"$r"
+		else
+			after="$(grep -n -m1 '^pkgrel=' "$f" | cut -d: -f1)"
+			[[ -n "$after" ]] || after="$(wc -l <"$f")"
+		fi
+		{
+			head -n "$after" "$f"
+			cat "$tmp.block"
+			tail -n +$((after + 1)) "$f"
+		} >"$tmp"
+	fi
+	cat "$tmp" >"$f"
+	rm -f "$tmp" "$tmp.block"
+}
+
+# acrescenta <valor> no array <nome> se ainda não estiver lá
+add_unique() {
+	local -n _arr="$1"
+	local x
+	for x in "${_arr[@]}"; do
+		[[ "$x" == "$2" ]] && return 0
+	done
+	_arr+=("$2")
+}
+
+# translate_deps_core <origem>
+# entrada: IN_DEPS / IN_MDEPS   saída: OUT_DEPS / OUT_MDEPS / OUT_MISSING
+translate_deps_core() {
+	local origin="$1" has_xbps=0 tok new dv n
+	OUT_DEPS=() OUT_MDEPS=() OUT_MISSING=()
+	command -v xbps-query >/dev/null 2>&1 && has_xbps=1
+
+	for tok in "${IN_DEPS[@]}"; do
+		# variáveis/expressões: mantém como está
+		if [[ "$tok" == *'$'* ]]; then
+			add_unique OUT_DEPS "$tok"
+			continue
+		fi
+		map_dep "$origin" "$tok"
+		new="$MAP_NAME"
+		[[ -n "$new" ]] || continue
+		if [[ "$new" == \?* ]]; then
+			add_unique OUT_MISSING "${new#\?}"
+			continue
+		fi
+		# pediu headers no depends: vai para o makedepends
+		if ((MAP_ISDEV)); then
+			dv="$(devel_of "$new")"
+			# sem -devel no Void: headers/dados ficam no próprio pacote
+			[[ -z "$dv" ]] && { ((has_xbps)) && dv="$new" || dv="$new-devel"; }
+			add_unique OUT_MDEPS "$dv$MAP_OP"
+			continue
+		fi
+		# Venom/Debian não separam bem build/runtime: ferramenta de build vai para o makedepends
+		if [[ "$origin" == venom && -n "${PKGMAP_MAKE[$new]+x}" ]]; then
+			add_unique OUT_MDEPS "$new$MAP_OP"
+			continue
+		fi
+		add_unique OUT_DEPS "$new$MAP_OP"
+		# Arch/Venom: biblioteca no depends também precisa do -devel para o build
+		if ((has_xbps)) && [[ "$origin" == arch || "$origin" == venom ]] && [[ -z "${PKGMAP_MAKE[$new]+x}" ]]; then
+			dv="$(devel_of "$new")"
+			[[ -n "$dv" ]] && add_unique OUT_MDEPS "$dv$MAP_OP"
+		fi
+	done
+
+	for tok in "${IN_MDEPS[@]}"; do
+		if [[ "$tok" == *'$'* ]]; then
+			add_unique OUT_MDEPS "$tok"
+			continue
+		fi
+		map_dep "$origin" "$tok"
+		new="$MAP_NAME"
+		[[ -n "$new" ]] || continue
+		if [[ "$new" == \?* ]]; then
+			add_unique OUT_MISSING "${new#\?}"
+			continue
+		fi
+		if ((MAP_ISDEV)); then
+			dv="$(devel_of "$new")"
+			[[ -z "$dv" ]] && { ((has_xbps)) && dv="$new" || dv="$new-devel"; }
+			new="$dv"
+		elif ((has_xbps)) && [[ "$origin" == arch || "$origin" == venom ]] && [[ -z "${PKGMAP_MAKE[$new]+x}" ]]; then
+			# Arch/Venom: os headers vêm no pacote principal; no Void ficam no -devel
+			dv="$(devel_of "$new")"
+			[[ -n "$dv" ]] && new="$dv"
+		fi
+		add_unique OUT_MDEPS "$new$MAP_OP"
+	done
+
+	if ((has_xbps)); then
+		for tok in "${OUT_DEPS[@]}" "${OUT_MDEPS[@]}"; do
+			[[ "$tok" == *'$'* ]] && continue
+			n="$(strip_dep_op "$tok")"
+			repo_has "$n" || add_unique OUT_MISSING "$n"
+		done
+	fi
+}
+
+# translate_pkgfile_deps <origem> <PKGFILE>
+# traduz depends/makedepends de um PKGFILE já escrito (feito só na importação)
+translate_pkgfile_deps() {
+	local origin="$1" f="$2" note
+	local odeps=() omdeps=()
+
+	if ! load_pkgmap; then
+		warn "pkgnames.map não encontrado: depends/makedepends NÃO foram traduzidos"
+		return 0
+	fi
+	command -v xbps-query >/dev/null 2>&1 ||
+		warn "xbps-query não encontrado: sem -devel automático e sem conferência no repositório do Void"
+
+	mapfile -t odeps < <(dep_array_items "$f" depends)
+	mapfile -t omdeps < <(dep_array_items "$f" makedepends)
+	((${#odeps[@]} + ${#omdeps[@]})) || return 0
+
+	msg "Traduzindo depends/makedepends ($origin -> Void)"
+	IN_DEPS=("${odeps[@]}")
+	IN_MDEPS=("${omdeps[@]}")
+	translate_deps_core "$origin"
+
+	if [[ "${OUT_DEPS[*]}" != "${odeps[*]}" ]]; then
+		note=""
+		((${#odeps[@]})) && note="# NOTE: depends original ($origin): ${odeps[*]}"
+		dep_array_write "$f" depends "$note" "${OUT_DEPS[@]}"
+	fi
+	if [[ "${OUT_MDEPS[*]}" != "${omdeps[*]}" ]]; then
+		note=""
+		((${#omdeps[@]})) && note="# NOTE: makedepends original ($origin): ${omdeps[*]}"
+		dep_array_write "$f" makedepends "$note" "${OUT_MDEPS[@]}"
+	fi
+	report_missing_deps
+}
+
+report_missing_deps() {
+	((${#OUT_MISSING[@]})) || return 0
+	warn "não encontrados nos repositórios do Void (corrija no PKGFILE ou acrescente no pkgnames.map): ${OUT_MISSING[*]}"
+}
+
+# escreve depends/makedepends traduzidos num PKGFILE gerado do zero
+# write_translated_deps <origem> <PKGFILE>   (usa IN_DEPS/IN_MDEPS)
+write_translated_deps() {
+	local origin="$1" f="$2" note
+	if ! load_pkgmap; then
+		warn "pkgnames.map não encontrado: depends/makedepends NÃO foram traduzidos"
+		OUT_DEPS=("${IN_DEPS[@]}") OUT_MDEPS=("${IN_MDEPS[@]}") OUT_MISSING=()
+	else
+		command -v xbps-query >/dev/null 2>&1 ||
+			warn "xbps-query não encontrado: sem -devel automático e sem conferência no repositório do Void"
+		msg "Traduzindo depends/makedepends ($origin -> Void)"
+		translate_deps_core "$origin"
+	fi
+	note=""
+	((${#IN_DEPS[@]})) && note="# NOTE: depends original ($origin): ${IN_DEPS[*]}"
+	dep_array_write "$f" depends "$note" "${OUT_DEPS[@]}"
+	note=""
+	((${#IN_MDEPS[@]})) && note="# NOTE: makedepends original ($origin): ${IN_MDEPS[*]}"
+	dep_array_write "$f" makedepends "$note" "${OUT_MDEPS[@]}"
+	report_missing_deps
+}
+
+# conferência no build (só com --checkdeps): confere TODAS as dependências
+# nos repositórios configurados, avisa cada uma e aborta antes do Lint
+check_deps_repo() {
+	local v d n missing=()
+	((CHECKDEPS)) || return 0
+	command -v xbps-query >/dev/null 2>&1 || die "--checkdeps: xbps-query não encontrado"
+	msg "Conferindo depends/makedepends nos repositórios configurados"
+	load_pkgmap || true
+	for v in depends makedepends; do
+		local -n _deps="$v"
+		for d in "${_deps[@]}"; do
+			[[ -z "$d" || "$d" == *'$'* ]] && continue
+			n="$(strip_dep_op "$d")"
+			repo_has "$n" && continue
+			xbps-query "$n" >/dev/null 2>&1 && continue
+			if [[ -n "${PKGMAP[$n]+x}" && "${PKGMAP[$n]}" != "-" ]]; then
+				warn "$v: '$n' não existe no Void; equivalente provável: ${PKGMAP[$n]}"
+			elif [[ "${PKGMAP[$n]:-}" == "-" ]]; then
+				warn "$v: '$n' não é usado no Void; remova do PKGFILE"
+			else
+				warn "$v: '$n' não encontrado nos repositórios configurados"
+			fi
+			missing+=("$n")
+		done
+		unset -n _deps
+	done
+
+	((${#missing[@]})) && die "dependências não encontradas (${#missing[@]}): ${missing[*]}"
+	msg "Todas as dependências encontradas"
+}
+
 sync_deps() {
 	[[ "$SYNCDEPS" -eq 1 ]] || return 0
 
@@ -974,6 +2136,8 @@ sync_deps() {
 		else
 			# já instalado? pula (evita "ERROR: Package already installed")
 			xbps-query "$d" &>/dev/null && continue
+			# fornecido por outro pacote instalado (provides)
+			LC_ALL=C xbps-install -n "$d" 2>&1 | grep -q "already installed" && continue
 			clean+=("$(strip_dep_op "$d")")
 		fi
 	done
@@ -1036,6 +2200,11 @@ fetch() {
 
 			[[ -z "$cname" ]] && cname="$(basename "$repo" .git)"
 
+			# PKGBUILD do Arch costuma usar #tag=<hash do commit>: trata como commit
+			if [[ "$ref_type" == tag || "$ref_type" == branch ]] && [[ "$ref" =~ ^[0-9a-f]{7,40}$ ]]; then
+				ref_type=commit
+			fi
+
 			if [[ -d "$cname/.git" ]]; then
 				msg "Usando repositório git existente: $cname"
 				cmd_run git -C "$cname" remote set-url origin "$repo"
@@ -1091,7 +2260,7 @@ fetch() {
 			fi
 			;;
 
-		http://* | https://*)
+		http://* | https://* | ftp://*)
 			# nome::url → salva com o nome dado (como no makepkg do Arch)
 			f="${cname:-${s##*/}}"
 
@@ -1182,6 +2351,12 @@ extract() {
 		return 0
 	fi
 
+	# só arquivos locais no source (copiados pelo fetch para o SRCDIR)
+	if [[ -n "$(ls -A . 2>/dev/null)" ]]; then
+		msg "Usando arquivos locais do source"
+		return 0
+	fi
+
 	die "nenhuma fonte encontrada (tarball, git ou src/)"
 }
 
@@ -1234,7 +2409,7 @@ find_privkey() {
 			return 0
 		}
 	done
-	die "chave privada não encontrada"
+	return 1
 }
 
 sh_create_REMOVE() {
@@ -1248,6 +2423,11 @@ sh_create_REMOVE() {
 		{
 			echo '#!/bin/bash'
 			echo '# Generated by pkgmake'
+			# o xbps executa o script com /bin/sh (dash no Void) e ignora o shebang;
+			# reexecuta em bash, se existir, para aceitar bashismos das funcoes do PKGFILE
+			echo 'if [ -z "${BASH_VERSION:-}" ] && [ -x /bin/bash ]; then'
+			echo '  exec /bin/bash "$0" "$@"'
+			echo 'fi'
 			echo 'set -e'
 			echo
       echo 'user="${SUDO_USER:-$USER}"'
@@ -1294,7 +2474,7 @@ sh_create_REMOVE() {
 		} >"$cScript"
 
 		chmod +x "$cScript"
-		shfmt -ln sh -w "$cScript"
+		shfmt -ln bash -w "$cScript"
 		IS_REMOVE_CREATED=true
 		return 0
 	fi
@@ -1312,6 +2492,11 @@ sh_create_INSTALL() {
 		{
 			echo '#!/bin/bash'
 			echo '# Generated by pkgmake'
+			# o xbps executa o script com /bin/sh (dash no Void) e ignora o shebang;
+			# reexecuta em bash, se existir, para aceitar bashismos das funcoes do PKGFILE
+			echo 'if [ -z "${BASH_VERSION:-}" ] && [ -x /bin/bash ]; then'
+			echo '  exec /bin/bash "$0" "$@"'
+			echo 'fi'
 			echo 'set -e'
 			echo
       echo 'user="${SUDO_USER:-$USER}"'
@@ -1323,7 +2508,7 @@ sh_create_INSTALL() {
       echo 'fi'
       echo 'user_home=$(getent passwd "$user" | cut -d: -f6)'
 			echo
-			echo 'if [ -t 1 ]; then'
+			echo 'if [ -t 1 ] || [ -t 2 ] || [ -n "${FORCE_COLOR:-}" ]; then'
 			echo '  RESET="$(printf "%b" "\033[0m")"'
 			echo '  RST="$(printf "%b" "\033[0m")"'
 			echo '  BLACK="$(printf "%b" "\033[1;30m")"'
@@ -1336,7 +2521,7 @@ sh_create_INSTALL() {
 			echo '  WHITE="$(printf "%b" "\033[1;37m")"'
 			echo 'fi'
 			echo 'log() {'
-			echo '  printf "%s[*]%s %s - %s\n" "$CYAN" "${BLACK}$pkgname" "${RST}" "${CYAN}$*${RESET}" 1>&2'
+			echo '  printf "%s[*]%s%s - %s%s\n" "$CYAN" "${BLACK}$pkgname" "${RST}" "${CYAN}$*" "${RESET}" 1>&2'
 			echo '}'
 			echo 'warn() {'
 			echo '  printf "%s[*]WARNING:%s %s - %s\n" "$YELLOW" "$RESET" "$pkgname" "$*" 1>&2'
@@ -1406,7 +2591,7 @@ sh_create_INSTALL() {
 		} >"$cScript"
 
 		chmod +x "$cScript"
-		shfmt -ln sh -w "$cScript"
+		shfmt -ln bash -w "$cScript"
 		IS_INSTALL_CREATED=true
 		return 0
 	fi
@@ -1450,6 +2635,8 @@ run_all() {
 	# pelas pastas em src/, que só existem depois da extração)
 	extract
 	detect_src
+	void_build_env
+	run_void_hook post_extract
 
 	# -------------------------------------------------
 	# Diretório de trabalho
@@ -1483,6 +2670,8 @@ run_all() {
 	# -------------------------------------------------
 	# Build
 	# -------------------------------------------------
+	run_void_hook pre_configure
+	run_void_hook pre_build
 	if ((HAS_BUILD)); then
 		msg "Build"
 		cd "$srcdir" || die "falha ao entrar em srcdir"
@@ -1493,6 +2682,7 @@ run_all() {
 		msg "Build style"
 		do_build_style
 	fi
+	run_void_hook post_build
 
 	# -------------------------------------------------
 	# DESTDIR (exceto venom)
@@ -1522,6 +2712,7 @@ run_all() {
 	if [[ "${build_style:-}" == "venom" ]]; then
 		msg "Package step skipped (build_style=venom)"
 	elif ((HAS_PACKAGE)); then
+		run_void_hook void_pre_install
 		msg "Package ${pkgname}"
 		cd "$srcdir" || die "falha ao entrar em srcdir"
 		if ! package; then
@@ -1530,10 +2721,21 @@ run_all() {
 	elif ((HAS_BUILD_STYLE)); then
 		msg "Package (fakeroot)"
 		command -v fakeroot >/dev/null 2>&1 || die "fakeroot não encontrado"
-		fakeroot make install DESTDIR="$DESTDIR" docdir=/usr/share/doc
+		run_void_hook void_pre_install
+		cd "$wrksrc" || die "falha ao entrar em wrksrc"
+		if [[ "${build_style:-}" == "gnu-makefile" ]]; then
+			# shellcheck disable=SC2086
+			fakeroot make install DESTDIR="$DESTDIR" PREFIX=/usr prefix=/usr ${make_install_args:-} ||
+				die "Package falhou, abortando empacotamento"
+		else
+			# shellcheck disable=SC2086
+			fakeroot make install DESTDIR="$DESTDIR" docdir=/usr/share/doc ${make_install_args:-} ||
+				die "Package falhou, abortando empacotamento"
+		fi
 	else
 		die "nenhuma etapa de install encontrada"
 	fi
+	run_void_hook void_post_install
 
 	# -------------------------------------------------
 	# Grava arquivos para backup
@@ -1549,6 +2751,17 @@ run_all() {
 	INSTALL_OPTS=()
 	[[ -f "$WORKDIR/INSTALL" ]] && INSTALL_OPTS+=(-S "$WORKDIR/INSTALL")
 
+	# shlib-provides: SONAMEs das bibliotecas do pacote (como o xbps-src faz).
+	# Sem isso, pacotes do Void que dependem dessas bibliotecas (ex.: terminology
+	# pedindo libecore.so.1) ficam "broken, unresolvable shlib" ao trocar a lib
+	# do Void por esta. O PKGFILE pode definir shlib_provides=() manualmente.
+	if declare -p shlib_provides &>/dev/null; then
+		shlib_provides_list="${shlib_provides[*]}"
+	else
+		shlib_provides_list="$(gen_shlib_provides "$pkgdir")"
+	fi
+	[[ -n "$shlib_provides_list" ]] && msg "shlib-provides: ${shlib_provides_list}"
+
 	msg "Create XBPS $PKGOUT"
 	cmd_run xbps-create \
 		--architecture "$ARCH" \
@@ -1560,6 +2773,7 @@ run_all() {
 		--provides "$provides_list" \
 		--replaces "$replaces_list" \
 		--conflicts "$conflicts_list" \
+		--shlib-provides "$shlib_provides_list" \
 		--config-files "$conf_files_arg" \
 		"$pkgdir"
 
@@ -1596,12 +2810,36 @@ run_all() {
 		if [[ "$inst_pkgver" == "$built_pkgver" ]]; then
 			# mesma versão instalada: xbps-install acusaria "already installed"
 			msg "${yellow}$built_pkgver${cyan} já está instalado (mesma versão)"
-			msg "Reinstall with: ${yellow}sudo /usr/bin/xbps-install -R $PKGDEST -S -f $pkgname${rst}"
+			msg "Reinstall with: ${yellow}sudo /usr/bin/xbps-install -R ${PKGMAKE_HOST_PKGDEST:-$PKGDEST} -S -f $pkgname${rst}"
 		else
 			cmd_run sudo xbps-install --dry-run -R "$PKGDEST" -S "$pkgname"
-			msg "Install with: ${yellow}sudo /usr/bin/xbps-install -R $PKGDEST -S $pkgname${rst}"
+			msg "Install with #1: ${yellow}sudo /usr/bin/xbps-install -R ${PKGMAKE_HOST_PKGDEST:-$PKGDEST} $pkgname${rst}"
+			msg "Install with #2: ${yellow}vinstall -R ${PKGMAKE_HOST_PKGDEST:-$PKGDEST} $pkgname${rst}"
 		fi
 	fi
+}
+
+################################################################################################################
+# gen_shlib_provides <pkgdir>
+#   imprime os SONAMEs das bibliotecas compartilhadas em lib/, usr/lib/ e usr/lib64/
+#   (só o primeiro nível: módulos/plugins em subpastas não entram, como no xbps-src)
+################################################################################################################
+gen_shlib_provides() {
+	local dir="$1" f soname
+	local -a sonames=()
+
+	if ! command -v readelf >/dev/null 2>&1; then
+		msg "readelf não encontrado (binutils): shlib-provides não gerado" >&2
+		return 0
+	fi
+
+	while IFS= read -r -d '' f; do
+		soname="$(readelf -d "$f" 2>/dev/null | sed -n 's/.*(SONAME).*\[\(.*\)\].*/\1/p')"
+		[[ -n "$soname" ]] && sonames+=("$soname")
+	done < <(find "$dir/lib" "$dir/usr/lib" "$dir/usr/lib64" -maxdepth 1 -type f -name '*.so*' -print0 2>/dev/null)
+
+	((${#sonames[@]})) || return 0
+	printf '%s\n' "${sonames[@]}" | sort -u | paste -sd' '
 }
 
 # dispatcher mínimo para build_style
@@ -1609,6 +2847,11 @@ do_build_style() {
 	case "$build_style" in
 	gnu-configure)
 		do_build_gnu_configure
+		;;
+	gnu-makefile)
+		cd "$wrksrc" || die "não foi possível entrar em wrksrc"
+		# shellcheck disable=SC2086
+		make ${makejobs:-} CC="${CC:-cc}" PREFIX=/usr prefix=/usr ${make_build_args:-}
 		;;
 	venom)
 		do_build_venom
@@ -1746,6 +2989,7 @@ ${bold}Uso:${reset}
 
 ${bold}Opções:${reset}
   ${green}-s${reset}, ${green}--syncdeps${reset}                   Instalar depends e makedepends
+      ${green}--checkdeps${reset}                  Conferir depends/makedepends nos repositórios e abortar se faltar algum
   ${green}-i${reset}, ${green}--install${reset}                    Instalar pacote após o build
   ${green}-f${reset}, ${green}--force${reset}                      Forçar reinstalação do pacote
   ${green}-q${reset}, ${green}--quiet${reset}                      Silenciar saída dos comandos
@@ -1755,7 +2999,7 @@ ${bold}Opções:${reset}
       ${green}--sign${reset}                       Assinar o pacote recém-construído após o build
       ${green}--sign-only${reset}                  Assinar pacotes do repositório local (sem build)
       ${green}--reindex${reset}                    Atualizar o índice do repositório local após o build
-      ${green}--reindex-only${reset}               Recriar o índice do repositório local e sair
+      ${green}--reindex-only${reset}               Recriar o índice do repositório local (assina pacotes sem .sig2) e sair
       ${green}--reindex-all${reset}                Assinar todos os pacotes e recriar o índice do repositório local e sair
       ${green}--dedup-repo${reset}                 Remove pacotes duplicados do repositório local, mantém a mais nova
   ${green}-c|--clean${reset}                       Limpar diretórios de trabalho
@@ -1767,6 +3011,9 @@ ${bold}Opções:${reset}
   ${green}new --from-voidlinuxbr ${yellow}<pacote>${reset}  Importar template de pacote da Comunidade VoidLinuxBR (requer revisão manual)
   ${green}new --from-void ${yellow}<pacote>${reset}         Importar template de pacote do Void Linux (requer revisão manual)
   ${green}new --from-venom ${yellow}<pacote>${reset}        Importar template de pacote do Venom Linux (requer revisão manual)
+  ${green}new --from-alpine ${yellow}<pacote>${reset}       Importar APKBUILD do Alpine Linux (requer revisão manual)
+  ${green}new --from-fedora ${yellow}<pacote>${reset}       Importar .spec do Fedora (requer revisão manual)
+  ${green}new --from-debian ${yellow}<pacote>${reset}       Importar pacote fonte do Debian (requer revisão manual)
   ${green}-d${reset}, ${green}--debug${reset}                      Ativa modo debug
   ${green}-h${reset}, ${green}--help${reset}                       Mostrar este ajuda
 
@@ -1822,11 +3069,7 @@ create_repodata() {
 
 	# assina o índice (se habilitado)
 	if [[ "$SIGNPKG" -eq 1 ]]; then
-		if [[ -n "$PRIVKEY" ]]; then
-			[[ -f "$PRIVKEY" ]] || die "PRIVKEY definido, mas chave não encontrada: $PRIVKEY"
-		else
-			find_privkey || die "Nenhuma chave privada encontrada para assinatura"
-		fi
+		ensure_privkey
 
 		local signedby=()
 		[[ -n "$PACKAGER" ]] && signedby=(--signedby "$PACKAGER")
@@ -1841,11 +3084,7 @@ create_repodata() {
 sign_only() {
 	local PKGOUT="$1"
 
-	if [[ -n "$PRIVKEY" ]]; then
-		[[ ! -f "$PRIVKEY" ]] && die "PRIVKEY definido, mas chave não encontrada: $PRIVKEY"
-	else
-		find_privkey || die "Nenhuma chave privada encontrada para assinatura"
-	fi
+	ensure_privkey
 
 	shopt -s nullglob
 
@@ -1867,7 +3106,12 @@ sign_only() {
 
 	msg "Usando chave: $PRIVKEY"
 	shopt -u nullglob
-	[[ "${#pkgs[@]}" -gt 0 ]] || die "nenhum pacote sem assinar em $PKGDEST"
+	if [[ "${#pkgs[@]}" -eq 0 ]]; then
+		# no --sign-only é erro; no --reindex-only só não há nada a assinar
+		((SIGN_ONLY)) && die "nenhum pacote sem assinar em $PKGDEST"
+		msg "nenhum pacote sem assinar em $PKGDEST"
+		return 0
+	fi
 
 	for pkg in "${pkgs[@]}"; do
 		#		msg "Sign package: $(basename "$pkg")"
@@ -1888,6 +3132,21 @@ resolve_conffiles() {
 	# xbps-query --property=conf_files pkgmake
 }
 
+# hooks do xbps-src (post_extract, pre_build...) rodam dentro do $wrksrc
+run_void_hook() {
+	pkg_has_fn "$1" || return 0
+	msg "Hook: $1"
+	(cd "$wrksrc" && "$1") || die "$1 falhou"
+}
+
+# template do Void (xbps-src): variáveis que ele espera do ambiente
+void_build_env() {
+	[[ -n "${distfiles:-}" || -n "${short_desc:-}" ]] || return 0
+	: "${CC:=cc}" "${CXX:=c++}" "${CFLAGS:=-O2 -pipe}" "${CXXFLAGS:=$CFLAGS}" "${LDFLAGS:=}"
+	: "${makejobs:=-j$(nproc)}"
+	export CC CXX CFLAGS CXXFLAGS LDFLAGS makejobs
+}
+
 resolve_fns() {
 	# ---- wrappers (somente se o PKGFILE NÃO definiu a função) ----
 
@@ -1903,12 +3162,12 @@ resolve_fns() {
 
 	# build
 	if ! pkg_has_fn build && pkg_has_fn do_build; then
-		build() { do_build "$@"; }
+		build() { cd "$wrksrc" && do_build "$@"; }
 	fi
 
 	# package / install
 	if ! pkg_has_fn package && pkg_has_fn do_install; then
-		package() { do_install "$@"; }
+		package() { cd "$wrksrc" && do_install "$@"; }
 	fi
 
 	# fetch: sempre existe, do_fetch sobrescreve
@@ -1933,6 +3192,12 @@ resolve_fns() {
 
 	pkg_has_fn package && HAS_PACKAGE=1
 	pkg_has_fn do_install && HAS_PACKAGE=1
+
+	# template do Void com build_style (ex.: gnu-configure) sem funções próprias
+	case "${build_style:-}" in
+	"" | local | manual-install | venom) ;;
+	*) HAS_BUILD_STYLE=1 ;;
+	esac
 
 	IS_LOCAL_SOURCE=0
 	# declaração explícita
@@ -2121,11 +3386,11 @@ dedup_repo() {
 	local AllOldPackages
 	local lretval=1
 
-	msg "Iniciando deduplicação de pacotes no repositório local: $PKGDEST"
+	msg "Iniciando deduplicação de pacotes no repositório local: ${PKGMAKE_HOST_PKGDEST:-$PKGDEST}"
 	AllOldPackages=$(find "$PKGDEST" -type f -iname "*.$PKG_EXT" | sort -Vr | awk -F "$FETCH_RE" 'lista[$1]++')
 	for old in $AllOldPackages; do
-		msg "${red}=>Removendo pacote antigo: [$((++count))] => $(basename "${old}") ${reset}"
-		msg "${red}=>Removendo pacote antigo: [$((count))] => $(basename "${old}.sig2") ${reset}"
+		msg "${yellow}=>Removendo pacote antigo: [$((++count))] => $(basename "${old}") ${reset}"
+		msg "${yellow}=>Removendo pacote antigo: [$((count))] => $(basename "${old}.sig2") ${reset}"
 		rm -f "${old}" "${old}".sig2 >/dev/null 2>&-
 		lretval=0
 	done
@@ -2137,6 +3402,10 @@ while [[ $# -gt 0 ]]; do
 	case "$1" in
 	-s | --syncdeps)
 		CLI_SYNCDEPS=1
+		shift
+		;;
+	--checkdeps)
+		CHECKDEPS=1
 		shift
 		;;
 	-i | --install)
@@ -2184,7 +3453,10 @@ while [[ $# -gt 0 ]]; do
 		shift
 		;;
 	--privkey)
-		PRIVKEY="$2"
+		if [[ $# -lt 2 || "$2" == -* ]]; then
+			die "opção '$1' requer um argumento (caminho da chave)"
+		fi
+		CLI_PRIVKEY="$2"
 		shift 2
 		;;
 	-c | --clean)
@@ -2230,12 +3502,15 @@ while [[ $# -gt 0 ]]; do
 	esac
 done
 
+parse_config
+# --privkey da linha de comando tem prioridade sobre o PRIVKEY do /etc/pkgmake.conf
+[[ -n "$CLI_PRIVKEY" ]] && PRIVKEY="$CLI_PRIVKEY"
+
 if ((GEN_KEY)); then
 	gen_key
 	exit 0
 fi
 
-parse_config
 resolve_reindex
 resolve_pkgdest # BUGFIX: garante PKGDEST válido também nos atalhos --sign-only/--reindex-only/--reindex-all
 
@@ -2249,9 +3524,15 @@ if $REINDEX_ALL; then
 fi
 
 if $REINDEX_ONLY; then
-	#	REINDEX_FORCE=1
-	REINDEX_FORCE=2
+	# remove antigos, assina os pacotes sem .sig2 (se SIGNPKG=1) e
+	# atualiza o índice (incremental) e a assinatura do índice
+	resolve_signpkg
 	dedup_repo
+	if ((SIGNPKG)); then
+		REINDEX_FORCE=0 # sign_only: só os que NÃO têm .sig2
+		sign_only
+	fi
+	REINDEX_FORCE=2 # create_repodata: incremental (xbps-rindex -f -a)
 	create_repodata
 	exit 0
 fi
@@ -2270,6 +3551,7 @@ load_pkgfile
 sanitize_pkgfile_vars
 resolve_sources
 normalize_deps
+check_deps_repo
 normalize_dep_patterns
 resolve_fns
 validate_config # validação FINAL, com tudo resolvido

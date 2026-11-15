@@ -1,9 +1,8 @@
 # Maintainer: Vilmar Catafesta <vcatafesta@gmail.com>
 
 pkgname=noctalia-greeter
-_pkgname=noctalia-greeter
 pkgver=1.6.0
-pkgrel=1
+pkgrel=3
 pkgdesc="Greetd greeter for Noctalia"
 arch=('x86_64')
 url="https://github.com/noctalia-dev/noctalia-greeter"
@@ -25,6 +24,10 @@ depends=(
 	'wayland'
 	'wlroots0.20'
 	freetype
+	'libinput'
+	'libjxl'
+	'libxml2'
+	'tomlplusplus'
 )
 makedepends=(
 	'git'
@@ -32,8 +35,22 @@ makedepends=(
 	'ninja'
 	'pkgconf'
 	'wayland-protocols'
-  librsvg-devel
-  wlroots0.20-devel
+	librsvg-devel
+	wlroots0.20-devel
+	'stb'
+	'libwebp-devel'
+	'libjxl-devel'
+	'libxml2-devel'
+	'libinput-devel'
+	'tomlplusplus-devel'
+	'nlohmann-json'
+	'wayland-devel'
+	'libxkbcommon-devel'
+	'libglvnd-devel'
+	'cairo-devel'
+	'pango-devel'
+	'fontconfig-devel'
+	'freetype-devel'
 )
 optdepends=(
 	'noctalia-git: Wallpaper and palette sync from Noctalia'
@@ -44,7 +61,7 @@ source=("git+${url}.git")
 sha256sums=('SKIP')
 
 pkgver() {
-	cd "${_pkgname}"
+	cd "${pkgname}"
 
 	local version
 	version="$(sed -n "s/^  version: '\([^']*\)',/\1/p" meson.build)"
@@ -53,30 +70,52 @@ pkgver() {
 
 build() {
 	CXXFLAGS+=" -Wno-unused-result"
-	meson "${_pkgname}" build-release \
-		-Db_ndebug=true
-	meson compile -C build-release
+	meson setup "${pkgname}" build-release \
+		--prefix=/usr \
+		-Db_ndebug=true || return 1
+	meson compile -C build-release || return 1
 }
 
 package() {
 	meson install -C build-release --destdir "${pkgdir}"
 
-	install -Dm644 "${_pkgname}/LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
-	install -Dm644 "${_pkgname}/README.md" "${pkgdir}/usr/share/doc/${pkgname}/README.md"
+	install -Dm644 "${pkgname}/LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+	install -Dm644 "${pkgname}/README.md" "${pkgdir}/usr/share/doc/${pkgname}/README.md"
+}
+
+pre_install() {
+	log "Iniciando instalação"
 }
 
 post_install() {
-	if [[ ! -x /usr/local/bin/noctalia-greeter-apply-appearance ]]; then
+	if [ "${update:-}" = "yes" ]; then
+		log "Finalizando upgrade"
+	else
+		log "Finalizando instalação"
+	fi
+
+	if [ ! -x /usr/bin/noctalia-greeter-apply-appearance ]; then
 		return 0
 	fi
 
-	NOCTALIA_GREETER_SESSION_BIN=/usr/local/bin/noctalia-greeter-session \
-		/usr/share/noctalia-greeter/setup_greeter_system.sh || true
+	# versoes antigas instalavam em /usr/local/bin; ajusta o comando do greetd
+	if [ -f /etc/greetd/config.toml ] && grep -q '/usr/local/bin/noctalia-greeter' /etc/greetd/config.toml; then
+		cp -a /etc/greetd/config.toml /etc/greetd/config.toml.bak
+		sed -i 's#/usr/local/bin/noctalia-greeter#/usr/bin/noctalia-greeter#g' /etc/greetd/config.toml
+		log 'greetd: comando ajustado para /usr/bin (copia em /etc/greetd/config.toml.bak)'
+	fi
 
-	echo ""
-	echo "==> greetd should use: command = \"/usr/local/bin/noctalia-greeter-session\""
-	echo "==> Full config block: sudo noctalia-greeter-print-greetd-config"
-	echo ""
+	# prepara /var/lib/noctalia-greeter e o greeter.toml, sem alterar o PAM
+	/usr/bin/noctalia-greeter-apply-appearance --setup-system || true
+
+	echo
+	log '==> greetd should use: command = "/usr/bin/noctalia-greeter-session"'
+	log '==> Full config block: sudo noctalia-greeter-print-greetd-config'
+	echo
+}
+
+pre_upgrade() {
+	log "Iniciando upgrade"
 }
 
 post_upgrade() {

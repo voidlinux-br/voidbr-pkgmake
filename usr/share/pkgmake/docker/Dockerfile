@@ -5,7 +5,7 @@ FROM ghcr.io/void-linux/void-glibc-full:latest
 
 RUN xbps-install -Syu xbps \
 	&& xbps-install -Syu \
-	&& xbps-install -y base-devel bash git curl wget unzip fakeroot shfmt sudo shadow xz zstd ncurses \
+	&& xbps-install -y base-devel bash git curl wget unzip fakeroot shfmt sudo shadow xz zstd ncurses ncurses-devel \
 	&& rm -rf /var/cache/xbps/*
 
 # usuário de build (uid/gid ajustados no entrypoint para os do host)
@@ -13,7 +13,6 @@ RUN useradd -m -s /bin/bash builder \
 	&& echo 'builder ALL=(ALL) NOPASSWD: ALL' >/etc/sudoers.d/builder \
 	&& chmod 440 /etc/sudoers.d/builder
 
-COPY pkgmake.conf /etc/pkgmake.conf
 COPY entrypoint.sh /usr/local/bin/pkgmake-entrypoint
 RUN chmod 755 /usr/local/bin/pkgmake-entrypoint
 

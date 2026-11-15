@@ -20,6 +20,7 @@ _pkgmake() {
       -i --install
       -f --force
       -s --syncdeps
+      --checkdeps
       -q --quiet
       -v --verbose
       -c --clean
@@ -44,6 +45,9 @@ _pkgmake() {
       --from-void
       --from-voidlinuxbr
       --from-venom
+      --from-alpine
+      --from-fedora
+      --from-debian
    "
 
    # -------------------------------------------------
@@ -87,6 +91,12 @@ _pkgmake() {
       # --from-venom ativo → sugerir SOMENTE os repos
       if [[ " ${COMP_WORDS[*]} " =~ [[:space:]]--from-venom[[:space:]] ]]; then
          COMPREPLY=( $(compgen -W "$venom_repos" -- "$cur") )
+         return 0
+      fi
+
+      # --from-alpine ativo → sugerir os repos do Alpine
+      if [[ " ${COMP_WORDS[*]} " =~ [[:space:]]--from-alpine[[:space:]] ]]; then
+         COMPREPLY=( $(compgen -W "main/ community/ testing/" -- "$cur") )
          return 0
       fi
 
