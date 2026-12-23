@@ -1,0 +1,130 @@
+# Maintainer: Vilmar Catafesta <vcatafesta@gmail.com>
+#
+# Lazarus para o VoidBR: IDE gráfica (estilo Delphi) do Free Pascal.
+# O Void está parado no 2.2.0, com Qt5; aqui é o 4.8 com Qt6, que roda nativo
+# no Wayland.
+#
+# Dois pacotes, saídos do mesmo código-fonte:
+#   qt6pas   biblioteca que liga o Pascal ao Qt6 (libQt6Pas); o Void não tem.
+#            Os programas Qt6 feitos no Lazarus também dependem dela.
+#   lazarus  a IDE, o lazbuild e a LCL
+#
+# ATENÇÃO: o Lazarus só compila projetos com a mesma versão do fpc usada para
+# gerar o pacote. Gere e instale antes o fpc e o fpc-src (templates/fpc) e
+# recompile o Lazarus (subindo o pkgrel) a cada troca de versão do fpc.
+
+pkgbase=lazarus
+pkgname=(qt6pas lazarus)
+pkgver=4.8
+pkgrel=1
+pkgdesc="IDE gráfica para Free Pascal"
+arch=('x86_64')
+url="https://www.lazarus-ide.org"
+license=('GPL-2.0-or-later' 'LGPL-2.0-or-later' 'MPL-1.1')
+_fpcver=3.2.4
+_qt6pasver=6.2.10 # versão em lcl/interfaces/qt6/cbindings/Qt6Pas.pro
+_tag="lazarus_${pkgver//./_}"
+makedepends=(
+	fpc     # versão conferida no prepare()
+	fpc-src
+	gcc
+	make
+	rsync
+	qt6-base-devel
+	libX11-devel
+)
+source=("https://gitlab.com/freepascal.org/lazarus/lazarus/-/archive/${_tag}/lazarus-${_tag}.tar.bz2")
+sha256sums=('fcdaa4b6c2675bc89d1d9ececa549401c8688f99b61650b1b766b9b3528de490')
+
+prepare() {
+	# o pkgmake não confere os checksums: confere aqui
+	cd "$srcdir" || return 1
+	printf '%s  %s\n' "${sha256sums[0]}" "lazarus-${_tag}.tar.bz2" |
+		sha256sum -c - || return 1
+
+	# o fpc instalado tem de ser o mesmo que vai no depends
+	[ "$(fpc -iV)" = "$_fpcver" ] || {
+		echo "fpc ${_fpcver} não instalado (encontrado: $(fpc -iV))"
+		return 1
+	}
+	grep -q "VERSION = ${_qt6pasver}\$" \
+		"lazarus-${_tag}/lcl/interfaces/qt6/cbindings/Qt6Pas.pro" || {
+		echo "a versão do Qt6Pas mudou: atualize _qt6pasver"
+		return 1
+	}
+}
+
+build() {
+	# libQt6Pas
+	cd "$srcdir/lazarus-${_tag}/lcl/interfaces/qt6/cbindings" || return 1
+	/usr/lib/qt6/bin/qmake6 || return 1
+	make -j"$(nproc)" || return 1
+
+	# IDE completa (bigide), ligada à libQt6Pas recém-compilada
+	cd "$srcdir/lazarus-${_tag}" || return 1
+	make -j1 FPC=/usr/bin/fpc LCL_PLATFORM=qt6 \
+		OPT="-gl -Fl$PWD/lcl/interfaces/qt6/cbindings" bigide || return 1
+}
+
+package_qt6pas() {
+	pkgver="$_qt6pasver"
+	pkgdesc="Biblioteca de ligação do Free Pascal/Lazarus com o Qt6"
+	license=('LGPL-3.0-only')
+	depends=(qt6-base)
+
+	cd "$srcdir/lazarus-${_tag}/lcl/interfaces/qt6/cbindings" || return 1
+	make INSTALL_ROOT="$pkgdir" install || return 1
+	install -Dm644 COPYING.TXT -t "$pkgdir/usr/share/licenses/qt6pas/"
+}
+
+package_lazarus() {
+	pkgdesc="IDE gráfica (estilo Delphi) para Free Pascal, com Qt6"
+	depends=("fpc>=${_fpcver}"
+		"fpc-src>=${_fpcver}"
+		"qt6pas>=${_qt6pasver}"
+		gdb
+		make
+		libX11-devel)
+
+	cd "$srcdir/lazarus-${_tag}" || return 1
+	install -dm755 "$pkgdir"/usr/{bin,lib/lazarus,share/doc}
+
+	# o "make install" do Lazarus não serve para pacote: copia a árvore, sem
+	# /units (units da própria IDE, 135 MB: ao recompilar a IDE com componentes
+	# novos ela gera as suas em ~/.lazarus)
+	rsync -a --no-owner --no-group \
+		--exclude='.git*' \
+		--exclude='*.bak' --exclude='*.orig' --exclude='*.rej' --exclude='*.old' \
+		--exclude='/COPYING*' \
+		--exclude='/debian' \
+		--exclude='/docs' \
+		--exclude='/install' \
+		--exclude='/test' \
+		--exclude='/tools/install' \
+		--exclude='/*.app' \
+		--exclude='/units' \
+		--exclude='/lcl/interfaces/qt6/cbindings/tmp' \
+		--exclude='/lcl/interfaces/qt6/cbindings/Makefile' \
+		--exclude='/lcl/interfaces/qt6/cbindings/libQt6Pas*' \
+		./ "$pkgdir/usr/lib/lazarus/" || return 1
+
+	local _bin
+	for _bin in lazarus startlazarus lazbuild; do
+		strip "$pkgdir/usr/lib/lazarus/$_bin" || return 1
+		ln -s "../lib/lazarus/$_bin" "$pkgdir/usr/bin/$_bin"
+	done
+
+	# documentação: a IDE procura em /usr/lib/lazarus/docs
+	cp -a --no-preserve=ownership docs "$pkgdir/usr/share/doc/lazarus" || return 1
+	ln -s ../../share/doc/lazarus "$pkgdir/usr/lib/lazarus/docs"
+
+	install -Dm644 install/man/man1/*.1 -t "$pkgdir/usr/share/man/man1/"
+	install -Dm644 install/lazarus-mime.xml "$pkgdir/usr/share/mime/packages/lazarus.xml"
+	install -Dm644 images/ide_icon48x48.png "$pkgdir/usr/share/pixmaps/lazarus.png"
+	install -Dm644 install/lazarus.desktop -t "$pkgdir/usr/share/applications/"
+	# GTK e GUIDesigner juntos não valem aqui: a IDE é Qt6
+	sed -i 's/^Categories=.*/Categories=Development;IDE;GUIDesigner;/' \
+		"$pkgdir/usr/share/applications/lazarus.desktop"
+
+	install -Dm644 COPYING*.txt -t "$pkgdir/usr/share/licenses/lazarus/"
+}
