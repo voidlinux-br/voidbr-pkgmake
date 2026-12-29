@@ -1,0 +1,106 @@
+# Maintainer: Vilmar Catafesta <vcatafesta@gmail.com>
+#
+# Free Pascal Compiler para o VoidBR (o Void está parado no 3.2.0).
+#
+# Dois pacotes, com os mesmos nomes do Void:
+#   fpc      compilador, RTL, units, ferramentas e a IDE de texto (fp)
+#   fpc-src  código-fonte do FPC, exigido pelo Lazarus
+#
+# O FPC é escrito em Pascal e precisa de um compilador para se compilar. É usado
+# o binário oficial da versão estável anterior (3.2.2), só durante o build: o
+# fpc 3.2.0 do Void não precisa estar instalado.
+
+pkgbase=fpc
+pkgname=(fpc fpc-src)
+pkgver=3.2.4
+pkgrel=1
+pkgdesc="Free Pascal Compiler"
+arch=('x86_64')
+url="https://www.freepascal.org"
+license=('GPL-2.0-or-later' 'LGPL-2.1-or-later')
+makedepends=(
+	binutils
+	gcc
+	make
+)
+_bootver=3.2.2 # compilador inicial (bootstrap)
+source=("https://downloads.sourceforge.net/project/freepascal/Source/${pkgver}/fpcbuild-${pkgver}.source.tar.gz"
+	"https://downloads.sourceforge.net/project/freepascal/Linux/${_bootver}/fpc-${_bootver}.x86_64-linux.tar")
+sha256sums=('b592e059c29587ea0bbdc70370779a34859892f413dcb03ee75ba7ab8ed30ba6'
+	'5adac308a5534b6a76446d8311fc340747cbb7edeaacfe6b651493ff3fe31e83')
+
+prepare() {
+	# o pkgmake não confere os checksums: confere aqui
+	cd "$srcdir" || return 1
+	printf '%s  %s\n' \
+		"${sha256sums[0]}" "fpcbuild-${pkgver}.source.tar.gz" \
+		"${sha256sums[1]}" "fpc-${_bootver}.x86_64-linux.tar" |
+		sha256sum -c - || return 1
+
+	# compilador inicial: só o pacote base (ppcx64 e RTL)
+	rm -rf "$srcdir/bootstrap"
+	mkdir -p "$srcdir/bootstrap"
+	cd "$srcdir/fpc-${_bootver}.x86_64-linux" || return 1
+	tar -xf binary.x86_64-linux.tar base.x86_64-linux.tar.gz || return 1
+	tar -xzf base.x86_64-linux.tar.gz -C "$srcdir/bootstrap" || return 1
+	cd "$srcdir" || return 1
+
+	# fonte do fpc-src sai direto do tarball: a árvore do build fica cheia de
+	# .o e .ppu, que iriam junto no pacote
+	rm -rf "$srcdir/fpc-src"
+	mkdir -p "$srcdir/fpc-src"
+	tar -xzf "fpcbuild-${pkgver}.source.tar.gz" -C "$srcdir/fpc-src" \
+		--strip-components=2 "fpcbuild-${pkgver}/fpcsrc" || return 1
+}
+
+build() {
+	cd "$srcdir/fpcbuild-${pkgver}" || return 1
+	make build NOGDB=1 \
+		FPC="$srcdir/bootstrap/lib/fpc/${_bootver}/ppcx64" || return 1
+}
+
+package_fpc() {
+	pkgdesc="Free Pascal Compiler - compilador Object Pascal"
+	# gcc: traz o as/ld (binutils), o crt1.o (glibc-devel) e a libgcc; sem eles
+	# não liga nenhum programa que use a libc (cthreads, cmem, bibliotecas C)
+	depends=(gcc make)
+	backup=(/etc/fpc.cfg
+		/etc/fppkg.cfg
+		/etc/fppkg/default)
+
+	local _fpcdir="$pkgdir/usr/lib/fpc/${pkgver}"
+
+	cd "$srcdir/fpcbuild-${pkgver}" || return 1
+	make -j1 install NOGDB=1 \
+		FPC="$PWD/fpcsrc/compiler/ppcx64" \
+		PREFIX="$pkgdir/usr" \
+		INSTALL_MANDIR="$pkgdir/usr/share/man" || return 1
+
+	ln -sf "../lib/fpc/${pkgver}/ppcx64" "$pkgdir/usr/bin/ppcx64"
+
+	# /etc/fpc.cfg, /etc/fppkg.cfg e /etc/fppkg/default
+	install -dm755 "$pkgdir/etc"
+	PATH="$pkgdir/usr/bin:$PATH" "$_fpcdir/samplecfg" "$_fpcdir" "$pkgdir/etc" || return 1
+	grep -rlI --null -- "$pkgdir" "$pkgdir/etc" "$_fpcdir/ide" |
+		xargs -0r sed -i "s|$pkgdir||g"
+
+	# o samplecfg grava a versão exata do gcc da máquina de build, e o fpc
+	# pararia de ligar programas quando o gcc mudasse de versão: usa curinga
+	sed -i -E 's|^-Fl/usr/lib(64)?/gcc/([^/]+)/.*|-Fl/usr/lib/gcc/\2/*|' "$pkgdir/etc/fpc.cfg"
+	grep -q '^-Fl/usr/lib/gcc/.*/\*$' "$pkgdir/etc/fpc.cfg" || {
+		echo "caminho do gcc não encontrado no fpc.cfg"
+		return 1
+	}
+
+	install -Dm644 fpcsrc/rtl/COPYING.FPC -t "$pkgdir/usr/share/licenses/fpc/"
+	install -Dm644 fpcsrc/compiler/COPYING.txt -t "$pkgdir/usr/share/licenses/fpc/"
+}
+
+package_fpc-src() {
+	pkgdesc="Free Pascal Compiler - código-fonte (exigido pelo Lazarus)"
+	depends=()
+
+	install -dm755 "$pkgdir/usr/lib/fpc/src"
+	cp -a --no-preserve=ownership "$srcdir/fpc-src/." "$pkgdir/usr/lib/fpc/src/" || return 1
+	install -Dm644 "$srcdir/fpc-src/rtl/COPYING.FPC" -t "$pkgdir/usr/share/licenses/fpc-src/"
+}
